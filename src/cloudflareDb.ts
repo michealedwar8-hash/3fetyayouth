@@ -1177,10 +1177,60 @@ const cfListeners = new Set<RealtimeCallback>();
 let cfWs: WebSocket | null = null;
 let cfReconnectTimer: any = null;
 let cfPingInterval: any = null;
+let cfPongWatchTimer: any = null;
 let cfConnected = false;
+let cfLastPongAt = 0;
 
 export function isCloudflareRealtimeConnected(): boolean {
-  return cfConnected;
+  return cfConnected && Boolean(cfWs && cfWs.readyState === WebSocket.OPEN);
+}
+
+export function forceReconnectCloudflareRealtime(): void {
+  if (typeof window === 'undefined' || typeof WebSocket === 'undefined') return;
+  if (cfReconnectTimer) {
+    clearTimeout(cfReconnectTimer);
+    cfReconnectTimer = null;
+  }
+  if (cfPongWatchTimer) {
+    clearTimeout(cfPongWatchTimer);
+    cfPongWatchTimer = null;
+  }
+  if (cfWs) {
+    try {
+      cfWs.onclose = null;
+      cfWs.onerror = null;
+      cfWs.onmessage = null;
+      cfWs.onopen = null;
+      cfWs.close();
+    } catch {}
+    cfWs = null;
+  }
+  cfConnected = false;
+  invalidateCloudflareEdgeVersion();
+  connectCloudflareRealtime();
+}
+
+export function pingAndVerifyCloudflareRealtime(): void {
+  if (typeof window === 'undefined' || typeof WebSocket === 'undefined') return;
+  if (!cfWs || cfWs.readyState !== WebSocket.OPEN) {
+    forceReconnectCloudflareRealtime();
+    return;
+  }
+  const pingSentAt = Date.now();
+  try {
+    cfWs.send('ping');
+  } catch {
+    forceReconnectCloudflareRealtime();
+    return;
+  }
+  if (cfPongWatchTimer) clearTimeout(cfPongWatchTimer);
+  cfPongWatchTimer = setTimeout(() => {
+    cfPongWatchTimer = null;
+    if (cfLastPongAt < pingSentAt) {
+      // iOS Safari killed TCP socket while suspended leaving WebSocket stuck OPEN -> force clean reconnect
+      forceReconnectCloudflareRealtime();
+    }
+  }, 2000);
 }
 
 export function connectCloudflareRealtime(): void {
@@ -1190,20 +1240,27 @@ export function connectCloudflareRealtime(): void {
   }
 
   try {
-    cfWs = new WebSocket(getCloudflareWsUrl());
-    cfWs.onopen = () => {
+    const ws = new WebSocket(getCloudflareWsUrl());
+    cfWs = ws;
+    ws.onopen = () => {
       cfConnected = true;
+      cfLastPongAt = Date.now();
+      invalidateCloudflareEdgeVersion();
       try {
-        cfWs?.send(JSON.stringify({
+        ws.send(JSON.stringify({
           type: 'join',
           memberId: 'client_' + Math.random().toString(36).slice(2, 8),
           name: 'ThreeYouthsClient',
           role: 'leader'
         }));
       } catch {}
+      cfListeners.forEach((cb) => {
+        try { cb({ type: 'ws_reconnected', at: Date.now() }); } catch {}
+      });
     };
 
-    cfWs.onmessage = (event) => {
+    ws.onmessage = (event) => {
+      cfLastPongAt = Date.now();
       if (!event.data || event.data === 'pong') return;
       try {
         const parsed = JSON.parse(event.data);
@@ -1216,23 +1273,25 @@ export function connectCloudflareRealtime(): void {
       } catch {}
     };
 
-    cfWs.onclose = () => {
-      cfConnected = false;
-      cfWs = null;
+    ws.onclose = () => {
+      if (cfWs === ws) {
+        cfConnected = false;
+        cfWs = null;
+      }
       if (cfReconnectTimer) clearTimeout(cfReconnectTimer);
-      cfReconnectTimer = setTimeout(() => connectCloudflareRealtime(), 4000);
+      cfReconnectTimer = setTimeout(() => connectCloudflareRealtime(), 2500);
     };
 
-    cfWs.onerror = () => {
+    ws.onerror = () => {
       cfConnected = false;
+      try { ws.close(); } catch {}
     };
 
     if (!cfPingInterval) {
       cfPingInterval = setInterval(() => {
-        if (cfWs && cfWs.readyState === WebSocket.OPEN) {
-          try { cfWs.send('ping'); } catch {}
-        }
-      }, 25000);
+        if (typeof document !== 'undefined' && document.hidden) return;
+        pingAndVerifyCloudflareRealtime();
+      }, 20000);
     }
   } catch {}
 }
@@ -1646,8 +1705,9 @@ export async function pushStateSliceToCloudflareD1(
   allowExplicitShrink = false
 ): Promise<boolean> {
   try {
-    // Allow attendance_session writes immediately even if initialFetchCompleted is still warming up
-    if (!initialFetchCompleted && sliceKey !== 'attendance_session') {
+    // Allow critical compact slices immediately even if initialFetchCompleted is still warming up
+    const immediateSlices = new Set(['attendance_session', 'special_assignments', 'meeting_holidays']);
+    if (!initialFetchCompleted && !immediateSlices.has(sliceKey)) {
       return false;
     }
 
@@ -1664,8 +1724,8 @@ export async function pushStateSliceToCloudflareD1(
 
     const serialized = typeof data === 'string' ? data : JSON.stringify(data);
 
-    // Immediate zero-debounce dispatch for attendance_session so all servants see session start/end in 0ms
-    if (sliceKey === 'attendance_session') {
+    // Immediate zero-debounce dispatch for critical slices (attendance_session & special_assignments) so mobile/iPhone never loses edits on app switch
+    if (sliceKey === 'attendance_session' || sliceKey === 'special_assignments') {
       try {
         const res = await fetch(getCloudflareApiUrl('/api/announcements-add'), {
           method: 'POST',
@@ -2835,17 +2895,35 @@ export function scheduleBackgroundBackupSave(members: any[]): void {
   backupSaveTimer = setTimeout(() => {
     const runSave = () => {
       try {
+        // Keep lightweight serialized registrants (photos stripped to __D1_PHOTO_REF__) so iPhone 5MB localStorage NEVER overflows
         const lightSerialized = serializeRegistrantsForLocalCache(members, false);
-        localStorage.setItem('three_youths_registrants_v3', lightSerialized);
+        try {
+          localStorage.setItem('three_youths_registrants_v3', lightSerialized);
+        } catch {
+          // If quota was previously full from legacy Base64 photo caches, evict heavy photo keys first & retry
+          try {
+            for (let i = localStorage.length - 1; i >= 0; i--) {
+              const k = localStorage.key(i);
+              if (k && (k.startsWith('three_youths_d1_photo_') || k.startsWith('three_youths_d1_ann_img_') || k === 'CLEAN_MASTER_DB_V1_CACHE')) {
+                localStorage.removeItem(k);
+              }
+            }
+            localStorage.setItem('three_youths_registrants_v3', lightSerialized);
+          } catch {}
+        }
         if (members.length > 25) {
           try {
-            const fullSerialized = serializeRegistrantsForLocalCache(members, true);
-            localStorage.setItem(CLEAN_MASTER_DB_KEY, fullSerialized);
-            localStorage.setItem(SAFE_BACKUP_MEMBERS_KEY, fullSerialized);
-          } catch {
+            // Only keep a single clean compact mirror (CLEAN_MASTER_DB_KEY) without duplicating multi-MB Base64 photos
             localStorage.setItem(CLEAN_MASTER_DB_KEY, lightSerialized);
-            localStorage.setItem(SAFE_BACKUP_MEMBERS_KEY, lightSerialized);
-          }
+            // Clear stale heavy duplicate caches so assignments, holidays, and visitation mode ALWAYS fit inside iPhone's 5MB limit
+            try { localStorage.removeItem('CLEAN_MASTER_DB_V1_CACHE'); } catch {}
+            try { localStorage.removeItem('three_youths_registrants_v1'); } catch {}
+            if (lightSerialized.length < 400_000) {
+              localStorage.setItem(SAFE_BACKUP_MEMBERS_KEY, lightSerialized);
+            } else {
+              try { localStorage.removeItem(SAFE_BACKUP_MEMBERS_KEY); } catch {}
+            }
+          } catch {}
         }
       } catch {}
     };
@@ -4969,6 +5047,53 @@ export async function fetchFullStateFromCloudflareD1(force = false): Promise<Rec
           const blkB = JSON.parse(slices.blocked_users.raw);
           if (Array.isArray(blkB)) {
             assembled.blockedUsers = blkB;
+          }
+        } catch {}
+      }
+
+      if (slices.meeting_holidays) {
+        try {
+          const mhB = JSON.parse(slices.meeting_holidays.raw);
+          if (mhB && typeof mhB === 'object') {
+            const mhMap = mhB.meetingHolidays && typeof mhB.meetingHolidays === 'object' ? mhB.meetingHolidays : mhB;
+            const mhTs = Number(mhB.meetingHolidaysUpdatedAt || mhB.updatedAt || slices.meeting_holidays.ts || 0);
+            const sysTs = Number(assembled.meetingHolidaysUpdatedAt || 0);
+            if (!assembled.meetingHolidays || mhTs >= sysTs) {
+              assembled.meetingHolidays = mhMap;
+              assembled.meetingHolidaysUpdatedAt = mhTs;
+            }
+          }
+        } catch {}
+      }
+
+      if (slices.special_assignments) {
+        try {
+          const saB = JSON.parse(slices.special_assignments.raw);
+          if (saB && typeof saB === 'object') {
+            const saModeTs = Number(saB.visitationModeUpdatedAt || 0);
+            const sysModeTs = Number(assembled.visitationModeUpdatedAt || 0);
+            if ((saB.visitationMode === 'general' || saB.visitationMode === 'special') && saModeTs >= sysModeTs) {
+              assembled.visitationMode = saB.visitationMode;
+              assembled.visitationModeUpdatedAt = saModeTs || Number(slices.special_assignments.ts || 0);
+            }
+            const saAsgnTs = Number(saB.assignmentsUpdatedAt || slices.special_assignments.ts || 0);
+            const sysAsgnTs = Number(assembled.assignmentsUpdatedAt || 0);
+            if (Array.isArray(saB.assignments) && (!Array.isArray(assembled.assignments) || saAsgnTs >= sysAsgnTs)) {
+              assembled.assignments = saB.assignments;
+              assembled.assignmentsUpdatedAt = saAsgnTs;
+            }
+            if (saB.specialVisitedMembers && typeof saB.specialVisitedMembers === 'object') {
+              assembled.specialVisitedMembers = {
+                ...(assembled.specialVisitedMembers && typeof assembled.specialVisitedMembers === 'object' ? assembled.specialVisitedMembers : {}),
+                ...saB.specialVisitedMembers
+              };
+            }
+            if (Array.isArray(saB.deletedAssignmentIds)) {
+              assembled.deletedAssignmentIds = Array.from(new Set([
+                ...(Array.isArray(assembled.deletedAssignmentIds) ? assembled.deletedAssignmentIds : []),
+                ...saB.deletedAssignmentIds
+              ]));
+            }
           }
         } catch {}
       }

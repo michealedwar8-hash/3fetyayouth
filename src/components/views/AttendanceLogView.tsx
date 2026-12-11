@@ -1,6 +1,6 @@
 import React, { useState, useMemo } from 'react';
-import { AttendanceRecord, Registrant, UserRole, VisitationNote } from '../../types';
-import { exportToCSV, storageService, playAttendanceBeep, deduplicateAndMergeMembers } from '../../services/storageService';
+import { AttendanceRecord, MeetingHolidayEntry, Registrant, UserRole, VisitationNote } from '../../types';
+import { exportToCSV, storageService, playAttendanceBeep, deduplicateAndMergeMembers, calculateAbsenceWithHolidays } from '../../services/storageService';
 import { 
   Calendar, 
   Download, 
@@ -39,7 +39,8 @@ import {
   CheckSquare,
   Square,
   RotateCcw,
-  ClipboardList
+  ClipboardList,
+  Sun
 } from 'lucide-react';
 
 interface AttendanceLogViewProps {
@@ -495,6 +496,45 @@ export const AttendanceLogView: React.FC<AttendanceLogViewProps> = ({
   const [selectedCalendarDate, setSelectedCalendarDate] = useState<string>(todayStr);
 
   // ==========================================
+  // MEETING HOLIDAYS ("إجازة الاجتماع") STATE & HANDLERS
+  // ==========================================
+  const [holidayReasonInput, setHolidayReasonInput] = useState<string>('');
+  const [holidayActionFeedback, setHolidayActionFeedback] = useState<string | null>(null);
+  const [showHolidayManagerModal, setShowHolidayManagerModal] = useState<boolean>(false);
+
+  const meetingHolidays = useMemo<Record<string, MeetingHolidayEntry>>(
+    () => storageService.getMeetingHolidays(),
+    [liveSyncVersion]
+  );
+
+  const sortedHolidayEntries = useMemo<MeetingHolidayEntry[]>(() => {
+    return Object.values(meetingHolidays).sort((a, b) => b.date.localeCompare(a.date));
+  }, [meetingHolidays]);
+
+  const canManageHolidays = currentUserRole !== 'member';
+  const todayHolidayEntry = meetingHolidays[todayStr] || null;
+  const todayIsHoliday = Boolean(todayHolidayEntry);
+  const selectedDateHolidayEntry = meetingHolidays[selectedCalendarDate] || null;
+  const selectedDateIsHoliday = Boolean(selectedDateHolidayEntry);
+
+  const handleToggleHoliday = React.useCallback(async (dateStr: string, explicitMakeHoliday?: boolean, customReason?: string) => {
+    if (!canManageHolidays || !dateStr) return;
+    const currentlyHoliday = Boolean(meetingHolidays[dateStr]);
+    const targetMakeHoliday = explicitMakeHoliday !== undefined ? explicitMakeHoliday : !currentlyHoliday;
+    const resolvedReason = (customReason ?? holidayReasonInput).trim() || meetingHolidays[dateStr]?.reason || 'إجازة رسمية للاجتماع';
+    await storageService.setHolidayDate(dateStr, targetMakeHoliday, resolvedReason, currentUserName);
+    setHolidayReasonInput('');
+    setLiveSyncVersion(v => v + 1);
+    setHolidayActionFeedback(
+      targetMakeHoliday
+        ? `🏖️ تم تحديد يوم (${dateStr}) كإجازة رسمية — لا يُحتسب من أيام الاجتماع ولا يدخل في حسابات الغياب والافتقاد.`
+        : `✅ تم إلغاء إجازة يوم (${dateStr}) وعاد ضمن أيام الاجتماع والافتقاد.`
+    );
+    setTimeout(() => setHolidayActionFeedback(null), 4500);
+    onRefresh?.();
+  }, [canManageHolidays, meetingHolidays, holidayReasonInput, currentUserName, onRefresh]);
+
+  // ==========================================
   // MANUAL ATTENDANCE TYPING & AUTOCOMPLETE WITH STAMP
   // ==========================================
   const [isTypeAttendanceModalOpen, setIsTypeAttendanceModalOpen] = useState<boolean>(false);
@@ -654,8 +694,16 @@ export const AttendanceLogView: React.FC<AttendanceLogViewProps> = ({
     }
   }, [attendanceCountByDate, todayStr, localTodayStr, latestActiveAttendanceDate, selectedCalendarDate]);
 
-  // Overall Historical Metrics
-  const totalMeetingDays = attendanceCountByDate.size;
+  // Overall Historical Metrics (excluding holiday dates from total meeting days)
+  const totalMeetingDays = useMemo(() => {
+    let count = 0;
+    attendanceCountByDate.forEach((cnt, date) => {
+      if (cnt > 0 && !meetingHolidays[date]) {
+        count++;
+      }
+    });
+    return count;
+  }, [attendanceCountByDate, meetingHolidays]);
   const totalCumulativeAttendance = effectiveAttendanceRecords.length;
 
   // Record day with highest attendance + exact Day, Month, Year
@@ -782,6 +830,8 @@ export const AttendanceLogView: React.FC<AttendanceLogViewProps> = ({
       isCurrentMonth: boolean;
       isFriday: boolean;
       isToday: boolean;
+      isHoliday: boolean;
+      holidayReason?: string;
       attendeeCount: number;
     }> = [];
 
@@ -792,6 +842,7 @@ export const AttendanceLogView: React.FC<AttendanceLogViewProps> = ({
         isCurrentMonth: false,
         isFriday: false,
         isToday: false,
+        isHoliday: false,
         attendeeCount: 0
       });
     }
@@ -803,6 +854,8 @@ export const AttendanceLogView: React.FC<AttendanceLogViewProps> = ({
       const dayDate = new Date(calendarYear, calendarMonth, d);
       const isFriday = dayDate.getDay() === 5; // Friday
       const isToday = dateStr === todayStr;
+      const holidayInfo = meetingHolidays[dateStr];
+      const isHoliday = Boolean(holidayInfo);
       const attendeeCount = attendanceCountByDate.get(dateStr) || 0;
 
       days.push({
@@ -811,12 +864,14 @@ export const AttendanceLogView: React.FC<AttendanceLogViewProps> = ({
         isCurrentMonth: true,
         isFriday,
         isToday,
+        isHoliday,
+        holidayReason: holidayInfo?.reason,
         attendeeCount
       });
     }
 
     return days;
-  }, [calendarYear, calendarMonth, todayStr, attendanceCountByDate]);
+  }, [calendarYear, calendarMonth, todayStr, attendanceCountByDate, meetingHolidays]);
 
   // Records for currently selected calendar date
   const selectedDateRecords = useMemo(() => {
@@ -879,12 +934,14 @@ export const AttendanceLogView: React.FC<AttendanceLogViewProps> = ({
   };
 
   const membersAbsenceData = useMemo(() => {
-    const todayMs = new Date(todayStr).getTime();
     const result: Array<{
       member: Registrant;
       lastAttendDate: string | null;
       daysAbsent: number;
       weeksAbsent: number;
+      rawDaysAbsent: number;
+      excludedHolidayWeeks: number;
+      excludedHolidayDates: string[];
       formattedDuration: string;
       hasAttendedBefore: boolean;
       visitationNotes: VisitationNote[];
@@ -906,19 +963,27 @@ export const AttendanceLogView: React.FC<AttendanceLogViewProps> = ({
       let lastDate: string | null = null;
       let daysAbsent = 0;
       let weeksAbsent = 0;
+      let rawDaysAbsent = 0;
+      let excludedHolidayWeeks = 0;
+      let excludedHolidayDates: string[] = [];
       let formattedDuration = '';
       let hasAttendedBefore = false;
 
       if (records.length > 0) {
         const sorted = [...records].sort((a, b) => b.date.localeCompare(a.date));
         lastDate = sorted[0].date;
-        const lastMs = new Date(lastDate).getTime();
-        daysAbsent = Math.max(0, Math.floor((todayMs - lastMs) / (1000 * 60 * 60 * 24)));
-        weeksAbsent = Math.floor(daysAbsent / 7);
+        const absenceCalc = calculateAbsenceWithHolidays(lastDate, todayStr, meetingHolidays);
+        daysAbsent = absenceCalc.daysAbsent;
+        weeksAbsent = absenceCalc.weeksAbsent;
+        rawDaysAbsent = absenceCalc.rawDaysAbsent;
+        excludedHolidayWeeks = absenceCalc.excludedHolidayWeeks;
+        excludedHolidayDates = absenceCalc.excludedHolidayDates;
         hasAttendedBefore = true;
 
-        if (weeksAbsent === 0) {
-          formattedDuration = daysAbsent === 0 ? 'حاضر اليوم' : `${daysAbsent} أيام`;
+        if (daysAbsent === 0) {
+          formattedDuration = todayIsHoliday ? 'اليوم إجازة — منتظم' : 'حاضر اليوم';
+        } else if (weeksAbsent === 0) {
+          formattedDuration = `${daysAbsent} أيام`;
         } else if (weeksAbsent === 1) {
           formattedDuration = daysAbsent === 7 ? 'أسبوع' : `أسبوع و ${daysAbsent % 7} أيام`;
         } else if (weeksAbsent === 2) {
@@ -945,6 +1010,9 @@ export const AttendanceLogView: React.FC<AttendanceLogViewProps> = ({
         lastAttendDate: lastDate,
         daysAbsent,
         weeksAbsent,
+        rawDaysAbsent,
+        excludedHolidayWeeks,
+        excludedHolidayDates,
         formattedDuration,
         hasAttendedBefore,
         visitationNotes: memberNotes
@@ -952,7 +1020,7 @@ export const AttendanceLogView: React.FC<AttendanceLogViewProps> = ({
     });
 
     return result;
-  }, [registrants, effectiveAttendanceRecords, todayStr, visitationNotes]);
+  }, [uniqueRegistrants, effectiveAttendanceRecords, todayStr, visitationNotes, meetingHolidays, todayIsHoliday]);
 
   const filteredAbsentList = useMemo(() => {
     let list = membersAbsenceData;
@@ -999,6 +1067,7 @@ export const AttendanceLogView: React.FC<AttendanceLogViewProps> = ({
         'النوع': item.member.gender === 'male' ? 'ذكر' : 'أنثى',
         'مدة الغياب (أيام)': item.daysAbsent,
         'مدة الغياب (أسابيع)': item.weeksAbsent,
+        'إجازات مستبعدة (أسابيع)': item.excludedHolidayWeeks,
         'آخر تاريخ حضور': item.lastAttendDate || 'لم يسجل حضور',
         'رقم الهاتف': item.member.phone,
         'رقم الواتساب': item.member.whatsapp,
@@ -1358,21 +1427,63 @@ export const AttendanceLogView: React.FC<AttendanceLogViewProps> = ({
         <div className="space-y-6 animate-fadeIn">
           
           {/* Top Banner Card: Today's Live Attendance */}
-          <div className="bg-gradient-to-r from-emerald-600 via-teal-700 to-slate-900 rounded-3xl p-6 text-white shadow-md flex flex-col md:flex-row items-center justify-between gap-4">
+          <div className={`rounded-3xl p-6 text-white shadow-md flex flex-col md:flex-row items-center justify-between gap-4 transition-all ${
+            todayIsHoliday
+              ? 'bg-gradient-to-r from-amber-600 via-orange-600 to-slate-900'
+              : 'bg-gradient-to-r from-emerald-600 via-teal-700 to-slate-900'
+          }`}>
             <div>
-              <div className="inline-flex items-center gap-1.5 bg-emerald-500/40 text-emerald-100 font-bold px-3 py-1 rounded-full border border-emerald-400/30 text-xs mb-2">
-                <Clock className="w-3.5 h-3.5 animate-pulse text-emerald-200" />
-                <span>سجل الحضور لليوم الحالي بالتوقيت العالمي (UTC)</span>
+              <div className="flex items-center gap-2 flex-wrap mb-2">
+                <div className={`inline-flex items-center gap-1.5 font-bold px-3 py-1 rounded-full border text-xs ${
+                  todayIsHoliday
+                    ? 'bg-amber-400/25 text-amber-100 border-amber-300/40'
+                    : 'bg-emerald-500/40 text-emerald-100 border-emerald-400/30'
+                }`}>
+                  {todayIsHoliday ? <Sun className="w-3.5 h-3.5 text-amber-200" /> : <Clock className="w-3.5 h-3.5 animate-pulse text-emerald-200" />}
+                  <span>سجل الحضور لليوم الحالي بالتوقيت العالمي (UTC)</span>
+                </div>
+                {todayIsHoliday && (
+                  <span className="inline-flex items-center gap-1 bg-white text-amber-900 font-black px-3 py-1 rounded-full text-xs shadow-xs">
+                    <span>🏖️ اليوم إجازة رسمية (غير محسوب بالافتقاد)</span>
+                  </span>
+                )}
               </div>
               <h2 className="text-2xl font-black text-white">
                 {todayFormattedTitle}
               </h2>
-              <p className="text-xs text-emerald-100 mt-1">
-                كشف الحضور المحدث في اللحظة الفعلية عند مسح رمز QR بالكاميرا أو الإدخال اليدوي.
+              <p className="text-xs text-white/85 mt-1">
+                {todayIsHoliday
+                  ? `اليوم محدد كإجازة رسمية (${todayHolidayEntry?.reason || 'إجازة رسمية للاجتماع'}) — لا يُحتسب ضمن أيام الاجتماع ولا يُحسب غياب أو افتقاد على أي عضو اليوم.`
+                  : 'كشف الحضور المحدث في اللحظة الفعلية عند مسح رمز QR بالكاميرا أو الإدخال اليدوي.'}
               </p>
             </div>
 
-            <div className="flex items-center gap-2.5">
+            <div className="flex items-center gap-2.5 flex-wrap justify-end">
+              {canManageHolidays && (
+                <button
+                  type="button"
+                  onClick={() => handleToggleHoliday(todayStr)}
+                  className={`px-4 py-2.5 rounded-2xl font-black text-xs shadow-sm transition flex items-center gap-1.5 cursor-pointer active:scale-95 ${
+                    todayIsHoliday
+                      ? 'bg-rose-600 hover:bg-rose-500 text-white border border-rose-300/40'
+                      : 'bg-amber-400 hover:bg-amber-300 text-slate-950'
+                  }`}
+                  title={todayIsHoliday ? 'إلغاء إجازة اليوم الحالي وإعادته لحسابات الحضور والافتقاد' : 'تحديد اليوم الحالي (UTC) كإجازة رسمية بحيث لا يُحسب كغياب على الأعضاء'}
+                >
+                  {todayIsHoliday ? (
+                    <>
+                      <RotateCcw className="w-4 h-4" />
+                      <span>إلغاء إجازة اليوم ✕</span>
+                    </>
+                  ) : (
+                    <>
+                      <Sun className="w-4 h-4" />
+                      <span>تحديد اليوم إجازة 🏖️</span>
+                    </>
+                  )}
+                </button>
+              )}
+
               <button
                 type="button"
                 onClick={handleExportTodayCSV}
@@ -1394,6 +1505,64 @@ export const AttendanceLogView: React.FC<AttendanceLogViewProps> = ({
               </button>
             </div>
           </div>
+
+          {holidayActionFeedback && (
+            <div className="p-3.5 rounded-2xl bg-amber-50 border border-amber-300 text-amber-950 font-black text-xs flex items-center justify-between gap-2 shadow-xs animate-fadeIn">
+              <span>{holidayActionFeedback}</span>
+              <button
+                type="button"
+                onClick={() => setHolidayActionFeedback(null)}
+                className="text-amber-800 hover:text-slate-900 p-1"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+          )}
+
+          {todayIsHoliday && (
+            <div className="bg-amber-50 border-2 border-amber-300 rounded-3xl p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-3 shadow-xs">
+              <div className="flex items-start gap-3">
+                <div className="w-11 h-11 rounded-2xl bg-amber-400 text-slate-950 flex items-center justify-center shrink-0">
+                  <Sun className="w-6 h-6" />
+                </div>
+                <div>
+                  <h3 className="text-sm sm:text-base font-black text-amber-950">
+                    🏖️ اليوم الحالي ({todayStr} - UTC) إجازة للاجتماع
+                  </h3>
+                  <p className="text-xs text-amber-900/90 mt-0.5 leading-relaxed">
+                    السبب: <strong>{todayHolidayEntry?.reason || 'إجازة رسمية للاجتماع'}</strong> — لا يُحتسب هذا اليوم ضمن أيام الاجتماع ولا يُحسب على أي عضو أنه غاب اليوم أو يدخل في قائمة الافتقاد.
+                  </p>
+                </div>
+              </div>
+              {canManageHolidays && (
+                <div className="flex items-center gap-2 shrink-0 flex-wrap">
+                  <input
+                    type="text"
+                    value={holidayReasonInput}
+                    onChange={(e) => setHolidayReasonInput(e.target.value)}
+                    placeholder="تعديل سبب الإجازة..."
+                    className="px-3 py-1.5 rounded-xl border border-amber-300 bg-white text-xs font-bold text-slate-800 focus:outline-none focus:ring-2 focus:ring-amber-500 w-44"
+                  />
+                  {holidayReasonInput.trim() && (
+                    <button
+                      type="button"
+                      onClick={() => handleToggleHoliday(todayStr, true, holidayReasonInput)}
+                      className="px-3 py-1.5 rounded-xl bg-amber-600 hover:bg-amber-700 text-white font-black text-xs transition"
+                    >
+                      حفظ السبب
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => handleToggleHoliday(todayStr, false)}
+                    className="px-3.5 py-1.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white font-black text-xs transition"
+                  >
+                    إلغاء الإجازة
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
 
           {/* Quick Stats for Today: Total Today Attendance, Overall Attendance Rate, and Male/Female breakdown percentages */}
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
@@ -1700,11 +1869,21 @@ export const AttendanceLogView: React.FC<AttendanceLogViewProps> = ({
             </div>
 
             {/* Overall Aggregate Highlights */}
-            <div className="flex items-center gap-3">
+            <div className="flex items-center gap-2.5 flex-wrap justify-end">
               <div className="bg-white/10 backdrop-blur-xs border border-white/20 p-3 rounded-2xl text-center min-w-[90px]">
                 <span className="text-[10px] text-indigo-200 block">أيام الاجتماع</span>
                 <span className="text-xl font-black text-white font-mono">{totalMeetingDays}</span>
               </div>
+
+              <button
+                type="button"
+                onClick={() => setShowHolidayManagerModal(true)}
+                className="bg-amber-400/20 hover:bg-amber-400/30 backdrop-blur-xs border border-amber-300/40 p-3 rounded-2xl text-center min-w-[95px] transition cursor-pointer"
+                title="استعراض وإدارة جميع أيام الإجازات عبر السنين"
+              >
+                <span className="text-[10px] text-amber-200 block font-bold">أيام الإجازة 🏖️</span>
+                <span className="text-xl font-black text-amber-300 font-mono">{sortedHolidayEntries.length}</span>
+              </button>
 
               <div className="bg-white/10 backdrop-blur-xs border border-white/20 p-3 rounded-2xl text-center min-w-[90px]">
                 <span className="text-[10px] text-indigo-200 block">إجمالي الحضور</span>
@@ -1722,6 +1901,19 @@ export const AttendanceLogView: React.FC<AttendanceLogViewProps> = ({
               </div>
             </div>
           </div>
+
+          {holidayActionFeedback && (
+            <div className="p-3.5 rounded-2xl bg-amber-50 border border-amber-300 text-amber-950 font-black text-xs flex items-center justify-between gap-2 shadow-xs animate-fadeIn">
+              <span>{holidayActionFeedback}</span>
+              <button
+                type="button"
+                onClick={() => setHolidayActionFeedback(null)}
+                className="text-amber-800 hover:text-slate-900 p-1"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+          )}
 
           {/* Calendar Component */}
           <div className="bg-white rounded-3xl p-5 border border-slate-200/90 shadow-sm space-y-5">
@@ -1883,10 +2075,13 @@ export const AttendanceLogView: React.FC<AttendanceLogViewProps> = ({
 
                   const isSelected = dItem.dateStr === selectedCalendarDate;
                   const hasAttendance = dItem.attendeeCount > 0;
+                  const isHoliday = dItem.isHoliday;
 
                   let dayTileBg = 'bg-slate-50 border-slate-200 text-slate-800 hover:border-indigo-400';
                   
-                  if (hasAttendance) {
+                  if (isHoliday) {
+                    dayTileBg = 'bg-gradient-to-br from-amber-400 via-orange-400 to-amber-500 text-slate-950 border-amber-500 shadow-sm';
+                  } else if (hasAttendance) {
                     if (dItem.attendeeCount >= 10) {
                       dayTileBg = 'bg-gradient-to-br from-emerald-500 via-teal-600 to-indigo-600 text-white border-emerald-400 shadow-md shadow-emerald-500/25';
                     } else if (dItem.attendeeCount >= 4) {
@@ -1903,6 +2098,7 @@ export const AttendanceLogView: React.FC<AttendanceLogViewProps> = ({
                       key={dItem.dateStr}
                       type="button"
                       onClick={() => setSelectedCalendarDate(dItem.dateStr)}
+                      title={isHoliday ? `يوم إجازة: ${dItem.holidayReason || 'إجازة رسمية'}` : undefined}
                       className={`h-20 sm:h-24 p-2 rounded-2xl border transition-all text-right flex flex-col justify-between relative group ${dayTileBg} ${
                         isSelected 
                           ? 'ring-4 ring-indigo-500 ring-offset-2 scale-102 z-10' 
@@ -1911,20 +2107,31 @@ export const AttendanceLogView: React.FC<AttendanceLogViewProps> = ({
                     >
                       <div className="flex items-center justify-between w-full">
                         <span className={`text-sm sm:text-base font-black ${
-                          hasAttendance ? 'text-white' : 'text-slate-900'
+                          isHoliday ? 'text-slate-950' : hasAttendance ? 'text-white' : 'text-slate-900'
                         }`}>
                           {dItem.dayNum}
                         </span>
 
-                        {dItem.isToday && (
-                          <span className="text-[9px] font-black px-1.5 py-0.5 rounded-full bg-amber-400 text-slate-950 shadow-2xs">
-                            اليوم
-                          </span>
-                        )}
+                        <div className="flex items-center gap-1">
+                          {isHoliday && (
+                            <span className="text-[9px] font-black px-1.5 py-0.5 rounded-full bg-white text-amber-900 shadow-2xs">
+                              🏖️ إجازة
+                            </span>
+                          )}
+                          {dItem.isToday && !isHoliday && (
+                            <span className="text-[9px] font-black px-1.5 py-0.5 rounded-full bg-amber-400 text-slate-950 shadow-2xs">
+                              اليوم
+                            </span>
+                          )}
+                        </div>
                       </div>
 
                       <div className="w-full text-center">
-                        {hasAttendance ? (
+                        {isHoliday ? (
+                          <div className="inline-flex items-center gap-1 bg-white/85 text-amber-950 px-2 py-0.5 rounded-full text-[10px] font-black shadow-2xs max-w-full truncate">
+                            <span>معفى{hasAttendance ? ` (${dItem.attendeeCount})` : ''}</span>
+                          </div>
+                        ) : hasAttendance ? (
                           <div className="inline-flex items-center gap-1 bg-white/20 backdrop-blur-xs text-white px-2 py-0.5 rounded-full text-[10px] font-bold shadow-2xs">
                             <Check className="w-3 h-3 text-amber-300" />
                             <span>{dItem.attendeeCount} حاضر</span>
@@ -1955,6 +2162,10 @@ export const AttendanceLogView: React.FC<AttendanceLogViewProps> = ({
                   <span>يوم مسجل به حضور</span>
                 </div>
                 <div className="flex items-center gap-1.5">
+                  <div className="w-4 h-4 rounded-md bg-gradient-to-br from-amber-400 to-orange-500 border border-amber-500" />
+                  <span className="font-bold text-amber-800">يوم إجازة (معفى من الافتقاد)</span>
+                </div>
+                <div className="flex items-center gap-1.5">
                   <div className="w-4 h-4 rounded-md bg-amber-100 border border-amber-300" />
                   <span>يوم جمعة (موعد الاجتماع)</span>
                 </div>
@@ -1965,7 +2176,7 @@ export const AttendanceLogView: React.FC<AttendanceLogViewProps> = ({
               </div>
 
               <span className="text-[11px] text-slate-400">
-                انقر على أي يوم لاستعراض قائمة مخدوميه بالأسفل
+                انقر على أي يوم لتحديده كإجازة أو استعراض قائمة حضوره بالأسفل
               </span>
             </div>
 
@@ -1973,21 +2184,82 @@ export const AttendanceLogView: React.FC<AttendanceLogViewProps> = ({
 
           {/* Selected Date Table */}
           <div className="bg-white rounded-3xl shadow-xs border border-slate-200 overflow-hidden">
-            <div className="p-5 border-b border-slate-100 bg-gradient-to-r from-slate-50 to-indigo-50/30 flex flex-col sm:flex-row items-center justify-between gap-4">
+            <div className={`p-5 border-b border-slate-100 flex flex-col lg:flex-row items-start lg:items-center justify-between gap-4 ${
+              selectedDateIsHoliday
+                ? 'bg-gradient-to-r from-amber-50 via-orange-50/70 to-amber-50/40'
+                : 'bg-gradient-to-r from-slate-50 to-indigo-50/30'
+            }`}>
               <div>
-                <span className="text-xs bg-indigo-100 text-indigo-900 font-bold px-3 py-1 rounded-full border border-indigo-200 inline-block mb-1">
-                  كشف الحضور التفصيلي لليوم المختار
-                </span>
+                <div className="flex items-center gap-2 flex-wrap mb-1">
+                  <span className="text-xs bg-indigo-100 text-indigo-900 font-bold px-3 py-1 rounded-full border border-indigo-200 inline-block">
+                    كشف الحضور التفصيلي لليوم المختار ({selectedCalendarDate})
+                  </span>
+                  {selectedDateIsHoliday && (
+                    <span className="text-xs bg-amber-400 text-slate-950 font-black px-3 py-1 rounded-full inline-flex items-center gap-1 shadow-2xs">
+                      <Sun className="w-3.5 h-3.5" />
+                      <span>إجازة رسمية: {selectedDateHolidayEntry?.reason || 'إجازة الاجتماع'}</span>
+                    </span>
+                  )}
+                </div>
                 <h3 className="text-xl font-black text-slate-900">
                   {selectedDateFormattedTitle}
                 </h3>
                 <p className="text-xs text-slate-500 mt-0.5">
-                  أسماء وبيانات جميع المخدومين الذين تم تسجيل حضورهم في هذا التاريخ المحدد.
+                  {selectedDateIsHoliday
+                    ? 'هذا اليوم محدد كإجازة رسمية للاجتماع — تم استبعاده من أيام الاجتماع ولا يُحتسب على المخدومين غياباً في الافتقاد.'
+                    : 'أسماء وبيانات جميع المخدومين الذين تم تسجيل حضورهم في هذا التاريخ المحدد.'}
                 </p>
               </div>
 
-              <div className="flex items-center gap-2 flex-wrap">
-                <div className="relative w-full sm:w-72">
+              <div className="flex items-center gap-2 flex-wrap w-full lg:w-auto lg:justify-end">
+                {canManageHolidays && (
+                  <div className="flex items-center gap-1.5 bg-white p-1.5 rounded-2xl border border-amber-200 shadow-2xs">
+                    <input
+                      type="text"
+                      value={holidayReasonInput}
+                      onChange={(e) => setHolidayReasonInput(e.target.value)}
+                      placeholder={selectedDateIsHoliday ? 'تعديل سبب الإجازة...' : 'سبب الإجازة (اختياري)...'}
+                      className="px-2.5 py-1.5 rounded-xl bg-slate-50 border border-slate-200 text-xs font-bold text-slate-800 focus:outline-none focus:ring-2 focus:ring-amber-400 w-40"
+                    />
+                    {selectedDateIsHoliday && holidayReasonInput.trim() && (
+                      <button
+                        type="button"
+                        onClick={() => handleToggleHoliday(selectedCalendarDate, true, holidayReasonInput)}
+                        className="px-2.5 py-1.5 rounded-xl bg-amber-500 hover:bg-amber-600 text-white font-black text-xs transition"
+                      >
+                        تحديث السبب
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => handleToggleHoliday(selectedCalendarDate)}
+                      className={`px-3.5 py-2 rounded-xl font-black text-xs transition flex items-center gap-1.5 cursor-pointer active:scale-95 ${
+                        selectedDateIsHoliday
+                          ? 'bg-rose-600 hover:bg-rose-700 text-white'
+                          : 'bg-amber-400 hover:bg-amber-300 text-slate-950'
+                      }`}
+                      title={
+                        selectedDateIsHoliday
+                          ? 'إلغاء إجازة هذا اليوم وإعادته لحساب الافتقاد'
+                          : 'تحديد هذا اليوم كإجازة بحيث لا يُحتسب كغياب في الافتقاد على المخدومين'
+                      }
+                    >
+                      {selectedDateIsHoliday ? (
+                        <>
+                          <RotateCcw className="w-3.5 h-3.5" />
+                          <span>إلغاء إجازة هذا اليوم ✕</span>
+                        </>
+                      ) : (
+                        <>
+                          <Sun className="w-3.5 h-3.5" />
+                          <span>تحديد هذا اليوم إجازة 🏖️</span>
+                        </>
+                      )}
+                    </button>
+                  </div>
+                )}
+
+                <div className="relative w-full sm:w-64">
                   <Search className="w-4 h-4 text-slate-400 absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none" />
                   <input
                     type="text"
@@ -2048,12 +2320,22 @@ export const AttendanceLogView: React.FC<AttendanceLogViewProps> = ({
                   {filteredSelectedDateRecords.length === 0 ? (
                     <tr>
                       <td colSpan={8} className="py-12 text-center text-slate-400">
-                        <Calendar className="w-10 h-10 mx-auto mb-2 opacity-30 text-indigo-600" />
+                        {selectedDateIsHoliday ? (
+                          <Sun className="w-10 h-10 mx-auto mb-2 text-amber-500" />
+                        ) : (
+                          <Calendar className="w-10 h-10 mx-auto mb-2 opacity-30 text-indigo-600" />
+                        )}
                         <p className="text-sm font-bold text-slate-700">
-                          {selectedDateSearchQuery ? 'لا توجد أسماء مطابقة لبحثك في هذا اليوم' : `لم يتم تسجيل أي حضور في تاريخ ${selectedCalendarDate}`}
+                          {selectedDateSearchQuery
+                            ? 'لا توجد أسماء مطابقة لبحثك في هذا اليوم'
+                            : selectedDateIsHoliday
+                            ? `تاريخ ${selectedCalendarDate} محدد كإجازة رسمية (${selectedDateHolidayEntry?.reason || 'إجازة الاجتماع'}) 🏖️`
+                            : `لم يتم تسجيل أي حضور في تاريخ ${selectedCalendarDate}`}
                         </p>
                         <p className="text-xs text-slate-400 mt-1">
-                          يمكنك اختيار أي يوم آخر في التقويم أعلاه لعرض الحاضرين فيه.
+                          {selectedDateIsHoliday
+                            ? 'هذا اليوم معفى تماماً من الغياب ولا يُحسب ضمن الافتقاد على المخدومين.'
+                            : 'يمكنك تحديد هذا اليوم كإجازة أو اختيار أي يوم آخر في التقويم أعلاه لعرض الحاضرين فيه.'}
                         </p>
                       </td>
                     </tr>
@@ -2267,6 +2549,32 @@ export const AttendanceLogView: React.FC<AttendanceLogViewProps> = ({
               </button>
             </div>
           </div>
+
+          {/* Holiday Exclusion Status Notice in Absence & Visitation Filter */}
+          {(todayIsHoliday || sortedHolidayEntries.length > 0) && (
+            <div className="bg-amber-50 border border-amber-300 rounded-3xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 shadow-xs">
+              <div className="flex items-start gap-2.5">
+                <Sun className="w-5 h-5 text-amber-600 shrink-0 mt-0.5" />
+                <div>
+                  <p className="text-xs sm:text-sm font-black text-amber-950">
+                    {todayIsHoliday
+                      ? `🏖️ اليوم (${todayStr}) محدد كإجازة رسمية — لا يُحتسب غياب اليوم على أي عضو ولا يدخل في الافتقاد.`
+                      : `🏖️ نظام الإجازات مفعل (${sortedHolidayEntries.length} يوم إجازة مسجل عبر السنين).`}
+                  </p>
+                  <p className="text-[11px] text-amber-900 mt-0.5">
+                    جميع أيام الإجازة المسجلة تم استبعادها تلقائياً من حساب مدة الغياب وفلترة الافتقاد حتى لا يُحسب أي عضو غائباً في أيام الإجازات.
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setActiveSection('multi_year_calendar')}
+                className="px-3.5 py-2 rounded-2xl bg-amber-400 hover:bg-amber-300 text-slate-950 font-black text-xs shrink-0 transition"
+              >
+                إدارة الإجازات بالتقويم 🗓️
+              </button>
+            </div>
+          )}
 
           {/* Comfortable Filter Controls Card */}
           <div className="bg-white rounded-3xl p-5 border border-slate-200/90 shadow-sm space-y-4">
@@ -2591,6 +2899,13 @@ export const AttendanceLogView: React.FC<AttendanceLogViewProps> = ({
                                 {item.hasAttendedBefore ? formattedLastDate : '— (لم يسجل حضور بعد)'}
                               </span>
                             </div>
+
+                            {item.hasAttendedBefore && item.excludedHolidayWeeks > 0 && (
+                              <div className="inline-flex items-center gap-1 mt-1 px-2 py-0.5 rounded-full bg-amber-50 border border-amber-200 text-amber-900 text-[10px] font-bold">
+                                <Sun className="w-3 h-3 text-amber-600" />
+                                <span>تم استبعاد {item.excludedHolidayWeeks} إجازة من حساب الغياب</span>
+                              </div>
+                            )}
                           </div>
                         </div>
                       </div>
@@ -2689,6 +3004,88 @@ export const AttendanceLogView: React.FC<AttendanceLogViewProps> = ({
                   </div>
                 );
               })}
+            </div>
+          )}
+
+          {/* Holiday Dates Manager Modal */}
+          {showHolidayManagerModal && (
+            <div className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-xs flex items-center justify-center p-4" dir="rtl">
+              <div className="bg-white rounded-3xl max-w-lg w-full shadow-2xl border border-slate-200 overflow-hidden animate-fadeIn">
+                <div className="p-5 bg-gradient-to-r from-amber-500 to-orange-600 text-slate-950 flex items-center justify-between">
+                  <div className="flex items-center gap-2.5">
+                    <Sun className="w-6 h-6 text-slate-950" />
+                    <div>
+                      <h3 className="text-base font-black">أيام إجازات الاجتماع المسجلة ({sortedHolidayEntries.length})</h3>
+                      <p className="text-[11px] font-bold text-slate-900/80">
+                        أيام معفاة تلقائياً من أيام الاجتماع وحسابات الغياب والافتقاد
+                      </p>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setShowHolidayManagerModal(false)}
+                    className="p-1.5 rounded-xl bg-white/30 hover:bg-white/50 text-slate-950 transition"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+
+                <div className="p-5 max-h-[60vh] overflow-y-auto space-y-2.5">
+                  {sortedHolidayEntries.length === 0 ? (
+                    <div className="text-center py-8 text-slate-400 text-xs font-bold">
+                      لا توجد أيام إجازة مسجلة حالياً. اختر أي يوم من التقويم واضغط "تحديد هذا اليوم إجازة".
+                    </div>
+                  ) : (
+                    sortedHolidayEntries.map((entry) => (
+                      <div
+                        key={entry.date}
+                        className="flex items-center justify-between gap-3 p-3 rounded-2xl bg-amber-50 border border-amber-200"
+                      >
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const pts = entry.date.split('-').map(Number);
+                            if (pts.length === 3) {
+                              setCalendarYear(pts[0]);
+                              setCalendarMonth(pts[1] - 1);
+                              setSelectedCalendarDate(entry.date);
+                            }
+                            setShowHolidayManagerModal(false);
+                          }}
+                          className="text-right flex-1 hover:underline"
+                        >
+                          <div className="text-sm font-black text-slate-900 font-mono">
+                            🏖️ {entry.date}
+                          </div>
+                          <div className="text-xs text-amber-900 font-bold mt-0.5">
+                            {entry.reason}
+                          </div>
+                        </button>
+
+                        {canManageHolidays && (
+                          <button
+                            type="button"
+                            onClick={() => handleToggleHoliday(entry.date, false)}
+                            className="px-3 py-1.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white font-black text-xs shrink-0 transition"
+                          >
+                            إلغاء الإجازة ✕
+                          </button>
+                        )}
+                      </div>
+                    ))
+                  )}
+                </div>
+
+                <div className="p-4 border-t border-slate-100 bg-slate-50 flex justify-end">
+                  <button
+                    type="button"
+                    onClick={() => setShowHolidayManagerModal(false)}
+                    className="px-4 py-2 rounded-xl bg-slate-900 text-white font-bold text-xs"
+                  >
+                    إغلاق
+                  </button>
+                </div>
+              </div>
             </div>
           )}
 

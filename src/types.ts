@@ -214,7 +214,20 @@ export interface SpecialAssignment {
   endDate: string; // ISO
   periodDays: number;
   status: 'active' | 'completed';
+  accessToken?: string; // رمز سري فريد يتغير مع كل تعديل أو تدوير للتكليف
+  linkSlug?: string; // معرّف مميز للخادم في الرابط (مثال: mina-adel-ty0042)
+  linkVersion?: number; // رقم نسخة الرابط المخصص للخادم
+  selectionMode?: 'random' | 'manual'; // طريقة اختيار المخدومين (عشوائي بالسيستم أو يدوي)
 }
+
+export interface MeetingHolidayEntry {
+  date: string; // YYYY-MM-DD (UTC meeting date)
+  reason: string; // سبب الإجازة / ملاحظة التذكير
+  updatedAt: number;
+  updatedBy?: string;
+}
+
+export type MeetingHolidaysMap = Record<string, MeetingHolidayEntry>;
 
 export interface BlockedUser {
   id: string;

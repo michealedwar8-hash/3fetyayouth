@@ -1,6 +1,13 @@
 import React, { useState, useMemo } from 'react';
-import { Registrant, UserRole, VisitationNote } from '../../types';
-import { storageService, formatServantDisplayName } from '../../services/storageService';
+import { Registrant, SpecialAssignment, UserRole, VisitationNote } from '../../types';
+import {
+  storageService,
+  formatServantDisplayName,
+  getCairoNowParts,
+  normalizeArabicNameForComparison,
+  isThreePartNameMatch
+} from '../../services/storageService';
+import { getBaseMemberId } from '../../cloudflareDb';
 import { WhatsAppSelectorModal } from '../WhatsAppSelectorModal';
 import { 
   HeartHandshake, 
@@ -40,23 +47,55 @@ export const ServantVisitationView: React.FC<ServantVisitationViewProps> = ({
   registrants,
   onRefresh
 }) => {
-  // Special assignments designated for this servant
-  const mySpecialAssignments = useMemo(() => {
-    const allAssignments = storageService.getSpecialAssignments();
-    return allAssignments.filter(a => 
-      a.servantName === currentServantName || 
-      (a.servantId && registrants.some(r => r.id === a.servantId && r.fullName === currentServantName))
+  const [syncTick, setSyncTick] = useState(0);
+
+  // Special assignments designated for this servant (reactive to live storage/WebSocket updates)
+  const mySpecialAssignments = useMemo<SpecialAssignment[]>(() => {
+    const allAssignments: SpecialAssignment[] = storageService.getSpecialAssignments();
+    const cleanCurName = currentServantName.replace(/^(أ\.|أستاذ|أ\/|أبونا)\s*/, '').trim();
+    const normCurName = normalizeArabicNameForComparison(cleanCurName);
+    const matchedServant = registrants.find(r =>
+      (r.fullName && r.fullName.trim() === currentServantName.trim()) ||
+      (normCurName && normalizeArabicNameForComparison(r.fullName || '') === normCurName)
     );
-  }, [currentServantName, registrants]);
+    const servantBaseId = matchedServant ? getBaseMemberId(matchedServant.id) : '';
+    const servantBareId = servantBaseId.replace(/^reg_member_/, '');
+
+    return allAssignments.filter((a: SpecialAssignment) => {
+      if (!a) return false;
+      const aBase = a.servantId ? getBaseMemberId(a.servantId) : '';
+      const aBare = aBase.replace(/^reg_member_/, '');
+      if (matchedServant && a.servantId && (a.servantId === matchedServant.id || (servantBaseId && aBase === servantBaseId) || (servantBareId && aBare === servantBareId))) {
+        return true;
+      }
+      const cleanAssigned = (a.servantName || '').replace(/^(أ\.|أستاذ|أ\/|أبونا)\s*/, '').trim();
+      if (cleanAssigned && cleanCurName && (cleanAssigned === cleanCurName || cleanAssigned.includes(cleanCurName) || cleanCurName.includes(cleanAssigned))) {
+        return true;
+      }
+      const normAssigned = normalizeArabicNameForComparison(cleanAssigned);
+      if (normCurName && normAssigned && (normCurName === normAssigned || isThreePartNameMatch(cleanCurName, cleanAssigned))) {
+        return true;
+      }
+      return false;
+    });
+  }, [currentServantName, registrants, syncTick]);
 
   const [visitationMode, setVisitationMode] = useState<'special' | 'general' | 'random_batch'>(() => {
     return storageService.getActiveVisitationMode();
   });
 
-  // Real-time synchronization for community visitation mode
+  // Real-time synchronization for community visitation mode & special assignments (iPhone live sync)
   React.useEffect(() => {
+    storageService.fetchLatestServerData(true)
+      .then(() => {
+        setVisitationMode(storageService.getActiveVisitationMode());
+        setSyncTick(t => t + 1);
+      })
+      .catch(() => {});
+
     const unsub = storageService.subscribe(() => {
       setVisitationMode(storageService.getActiveVisitationMode());
+      setSyncTick(t => t + 1);
     });
     return () => unsub();
   }, []);
@@ -179,8 +218,8 @@ export const ServantVisitationView: React.FC<ServantVisitationViewProps> = ({
     onRefresh();
   };
 
-  const cairoNow = new Date(new Date().toLocaleString("en-US", { timeZone: "Africa/Cairo" }));
-  const todayDateStr = `${cairoNow.getDate()}/${cairoNow.getMonth() + 1}/${cairoNow.getFullYear()}`;
+  const cairoParts = getCairoNowParts();
+  const todayDateStr = `${cairoParts.day}/${cairoParts.month}/${cairoParts.year}`;
 
   const currentDisplayList = visitationMode === 'general' ? filteredGeneralMembers : randomBatchMembers;
   const visitedCount = currentDisplayList.filter(m => m.isVisitedGeneral).length;
@@ -235,7 +274,7 @@ export const ServantVisitationView: React.FC<ServantVisitationViewProps> = ({
                 }`}
               >
                 <Sparkles className="w-4 h-4 text-purple-300" />
-                <span>الافتقاد الخاص الموجه لي 🎯 ({mySpecialAssignments.reduce((acc, a) => acc + (a.assignedMemberIds?.length || 0), 0)})</span>
+                <span>الافتقاد الخاص الموجه لي 🎯 ({mySpecialAssignments.reduce((acc: number, a: SpecialAssignment) => acc + (a.assignedMemberIds?.length || 0), 0)})</span>
               </button>
             )}
 
@@ -304,14 +343,33 @@ export const ServantVisitationView: React.FC<ServantVisitationViewProps> = ({
               </p>
             </div>
           ) : (
-            mySpecialAssignments.map((assignment) => {
-              const assignedYouths = registrants.filter(r => (assignment.assignedMemberIds || []).includes(r.id));
+            mySpecialAssignments.map((assignment: SpecialAssignment) => {
+              const assignedSet = new Set<string>();
+              (assignment.assignedMemberIds || []).forEach((id: string) => {
+                const base = getBaseMemberId(id);
+                assignedSet.add(id);
+                if (base) assignedSet.add(base);
+                if (base) assignedSet.add(base.replace(/^reg_member_/, ''));
+              });
+              const assignedYouths = registrants.filter(r => {
+                const base = getBaseMemberId(r.id);
+                const bare = base.replace(/^reg_member_/, '');
+                const orig = (r as any).originalId ? getBaseMemberId(String((r as any).originalId)) : '';
+                return assignedSet.has(r.id) || assignedSet.has(base) || assignedSet.has(bare) || (orig && assignedSet.has(orig));
+              });
               const now = Date.now();
               const end = new Date(assignment.endDate).getTime();
               const diffDays = Math.ceil((end - now) / (1000 * 60 * 60 * 24));
               const isExpired = diffDays <= 0;
               const completedIds = assignment.completedMemberIds || [];
-              const completedCount = assignedYouths.filter(y => completedIds.includes(y.id)).length;
+              const completedSet = new Set<string>();
+              completedIds.forEach((cid: string) => {
+                const base = getBaseMemberId(cid);
+                completedSet.add(cid);
+                if (base) completedSet.add(base);
+                if (base) completedSet.add(base.replace(/^reg_member_/, ''));
+              });
+              const completedCount = assignedYouths.filter(y => completedSet.has(y.id) || completedSet.has(getBaseMemberId(y.id))).length;
               const progressPercent = assignedYouths.length > 0 ? Math.round((completedCount / assignedYouths.length) * 100) : 0;
 
               return (
@@ -377,7 +435,7 @@ export const ServantVisitationView: React.FC<ServantVisitationViewProps> = ({
                   {/* Youths Grid */}
                   <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
                     {assignedYouths.map((youth) => {
-                      const isCompleted = completedIds.includes(youth.id);
+                      const isCompleted = completedSet.has(youth.id) || completedSet.has(getBaseMemberId(youth.id));
 
                       return (
                         <div
@@ -726,7 +784,7 @@ export const ServantVisitationView: React.FC<ServantVisitationViewProps> = ({
                     {storageService.getVisitationNotes(selectedNoteMember.id).length === 0 ? (
                       <p className="text-xs text-slate-400 text-center py-4">لا توجد ملاحظات سابقة مسجلة لهذا المخدوم.</p>
                     ) : (
-                      storageService.getVisitationNotes(selectedNoteMember.id).map(n => (
+                      storageService.getVisitationNotes(selectedNoteMember.id).map((n: VisitationNote) => (
                         <div key={n.id} className="p-2.5 rounded-xl bg-slate-50 border border-slate-200 text-xs text-slate-700">
                           <p className="leading-relaxed">{n.notes}</p>
                           <div className="mt-1 flex items-center justify-between text-[10px] text-slate-400">

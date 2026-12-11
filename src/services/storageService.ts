@@ -17,6 +17,7 @@ import {
   connectCloudflareRealtime,
   subscribeCloudflareRealtime,
   broadcastCloudflareRealtime,
+  pingAndVerifyCloudflareRealtime,
   fetchFullStateFromCloudflareD1,
   syncRegistrantsSliceToCloudflareD1,
   syncAttendanceSliceToCloudflareD1,
@@ -286,7 +287,8 @@ import {
   KahootTeam,
   KahootTeamConfigItem,
   KahootSoloScore,
-  CardTemplate
+  CardTemplate,
+  MeetingHolidayEntry
 } from '../types';
 import { DEFAULT_CARD_TEMPLATE } from './cardTemplatePresets';
 import { oneSignalService } from './oneSignalService';
@@ -301,7 +303,9 @@ const REGISTRANTS_STORAGE_KEY = 'three_youths_registrants_v3';
 const ATTENDANCE_STORAGE_KEY = 'three_youths_attendance_v5';
 export const FRIDAY_STAMPS_STORAGE_KEY = 'three_youths_friday_stamps_v2';
 export const VISITATION_MODE_UPDATED_AT_KEY = 'three_youths_visitation_mode_updated_at';
+export const ASSIGNMENTS_UPDATED_AT_KEY = 'three_youths_assignments_updated_at';
 export const ASSIGNMENTS_STORAGE_KEY = 'three_youths_assignments_v1';
+export const DELETED_ASSIGNMENTS_STORAGE_KEY = 'three_youths_deleted_assignments_v1';
 export const SPECIAL_VISITED_STORAGE_KEY = 'three_youths_special_visited_v1';
 const LOGO_STORAGE_KEY = 'three_youths_custom_logo_v1';
 const CARD_TEMPLATE_STORAGE_KEY = 'three_youths_card_template_v1';
@@ -332,6 +336,8 @@ export const EVENT_ATTENDANCES_STORAGE_KEY = 'three_youths_event_attendances_v1'
 export const EVENT_AUDIT_LOGS_STORAGE_KEY = 'three_youths_event_audit_logs_v1';
 export const EVENT_STAFF_ASSIGNMENTS_STORAGE_KEY = 'three_youths_event_staff_assignments_v1';
 export const SITE_TEXT_OVERRIDES_STORAGE_KEY = 'three_youths_site_text_overrides_v1';
+export const MEETING_HOLIDAYS_STORAGE_KEY = 'three_youths_meeting_holidays_v1';
+export const MEETING_HOLIDAYS_UPDATED_AT_KEY = 'three_youths_meeting_holidays_updated_at';
 export const OWNER_DEVICE_AUTH_STORAGE_KEY = 'three_youths_owner_device_authorized_v1';
 
 const KEY_ALIASES: Record<string, string[]> = {
@@ -419,23 +425,22 @@ export const safeStorage = {
     if (typeof localStorage !== 'undefined') {
       try {
         localStorage.setItem(key, value);
-        if (aliases) {
-          aliases.forEach(a => {
-            try { localStorage.setItem(a, value); } catch {}
-          });
-        }
       } catch {
-        // Evict cached Base64 member photos from localStorage (they stay in RAM d1PhotoCache & Cloudflare D1) and retry
+        // iOS Safari 5MB quota protection: evict heavy Base64 photo caches & stale redundant backups (NEVER compact state like assignments/holidays/mode!)
         try {
-          const photoKeys: string[] = [];
+          const evictKeys: string[] = [
+            'CLEAN_MASTER_DB_V1_CACHE',
+            'three_youths_registrants_v1',
+            'SAFE_BACKUP_MEMBERS'
+          ];
           for (let i = 0; i < localStorage.length; i++) {
             const k = localStorage.key(i);
             if (k && (k.startsWith('three_youths_d1_photo_') || k.startsWith('three_youths_d1_ann_img_'))) {
-              photoKeys.push(k);
+              evictKeys.push(k);
             }
           }
-          photoKeys.forEach(pk => {
-            try { localStorage.removeItem(pk); } catch {}
+          evictKeys.forEach(ek => {
+            try { localStorage.removeItem(ek); } catch {}
           });
           localStorage.setItem(key, value);
         } catch {}
@@ -1750,8 +1755,45 @@ export const ROLE_PERMISSIONS: Record<UserRole, AdminPermissions> = {
 
 export const DEFAULT_ADMIN_PERMISSIONS: AdminPermissions = ROLE_PERMISSIONS.servant;
 
+// iOS-Safari-safe Cairo Date helper using Intl.DateTimeFormat.formatToParts (avoids WebKit Invalid Date on toLocaleString strings)
+export function getCairoNowParts(date: Date = new Date()): { year: number; month: number; day: number; hour: number; minute: number; second: number; isoDate: string } {
+  try {
+    const parts = new Intl.DateTimeFormat('en-GB', {
+      timeZone: 'Africa/Cairo',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+      hour12: false
+    }).formatToParts(date);
+    const get = (t: string) => Number(parts.find(p => p.type === t)?.value || 0);
+    const year = get('year') || date.getUTCFullYear();
+    const month = get('month') || (date.getUTCMonth() + 1);
+    const day = get('day') || date.getUTCDate();
+    const hour = get('hour') % 24;
+    const minute = get('minute');
+    const second = get('second');
+    const pad = (n: number) => String(n).padStart(2, '0');
+    return { year, month, day, hour, minute, second, isoDate: `${year}-${pad(month)}-${pad(day)}` };
+  } catch {
+    const shifted = new Date(date.getTime() + 2 * 60 * 60 * 1000);
+    const year = shifted.getUTCFullYear();
+    const month = shifted.getUTCMonth() + 1;
+    const day = shifted.getUTCDate();
+    const pad = (n: number) => String(n).padStart(2, '0');
+    return { year, month, day, hour: shifted.getUTCHours(), minute: shifted.getUTCMinutes(), second: shifted.getUTCSeconds(), isoDate: `${year}-${pad(month)}-${pad(day)}` };
+  }
+}
+
+export function getCairoLocalClockDate(date: Date = new Date()): Date {
+  const p = getCairoNowParts(date);
+  return new Date(p.year, p.month - 1, p.day, p.hour, p.minute, p.second);
+}
+
 // Seed sample members with realistic Cairo birthdays (some today, some in 3 days, some 4 days ago)
-const todayCairo = new Date(new Date().toLocaleString("en-US", { timeZone: "Africa/Cairo" }));
+const todayCairo = getCairoLocalClockDate();
 const padZero = (n: number) => String(n).padStart(2, '0');
 
 const todayMonthDay = `${padZero(todayCairo.getMonth() + 1)}-${padZero(todayCairo.getDate())}`;
@@ -2562,6 +2604,73 @@ function normalizeAttDateKey(input: any): string {
   return isNaN(parsed.getTime()) ? '' : parsed.toISOString().split('T')[0];
 }
 
+export function getWeekFridayDateStr(dateStr: string): string {
+  const clean = normalizeAttDateKey(dateStr);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(clean)) return clean;
+  const [y, m, d] = clean.split('-').map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d, 12, 0, 0));
+  if (isNaN(dt.getTime())) return clean;
+  const offsetToFriday = (5 - dt.getUTCDay() + 7) % 7;
+  dt.setUTCDate(dt.getUTCDate() + offsetToFriday);
+  return dt.toISOString().split('T')[0];
+}
+
+export function calculateAbsenceWithHolidays(
+  lastAttendDate: string,
+  todayStr: string,
+  holidaysMap: Record<string, MeetingHolidayEntry> | null | undefined
+): {
+  rawDaysAbsent: number;
+  daysAbsent: number;
+  weeksAbsent: number;
+  excludedHolidayWeeks: number;
+  excludedHolidayDates: string[];
+} {
+  const cleanLast = normalizeAttDateKey(lastAttendDate);
+  const cleanToday = normalizeAttDateKey(todayStr);
+  if (!cleanLast || !cleanToday) {
+    return { rawDaysAbsent: 0, daysAbsent: 0, weeksAbsent: 0, excludedHolidayWeeks: 0, excludedHolidayDates: [] };
+  }
+  const todayMs = new Date(`${cleanToday}T00:00:00.000Z`).getTime();
+  const lastMs = new Date(`${cleanLast}T00:00:00.000Z`).getTime();
+  const rawDaysAbsent = Math.max(0, Math.floor((todayMs - lastMs) / 86400000));
+  if (rawDaysAbsent === 0 || !holidaysMap || typeof holidaysMap !== 'object') {
+    return {
+      rawDaysAbsent,
+      daysAbsent: rawDaysAbsent,
+      weeksAbsent: Math.floor(rawDaysAbsent / 7),
+      excludedHolidayWeeks: 0,
+      excludedHolidayDates: []
+    };
+  }
+
+  const excludedDates: string[] = [];
+  const holidayWeekFridays = new Set<string>();
+
+  Object.keys(holidaysMap).forEach((rawKey) => {
+    const entry = holidaysMap[rawKey];
+    const hDate = normalizeAttDateKey(entry?.date || rawKey);
+    if (!hDate || !/^\d{4}-\d{2}-\d{2}$/.test(hDate)) return;
+    if (hDate > cleanLast && hDate <= cleanToday) {
+      excludedDates.push(hDate);
+      holidayWeekFridays.add(getWeekFridayDateStr(hDate));
+    }
+  });
+
+  const excludedHolidayWeeks = holidayWeekFridays.size;
+  const daysAbsent = Math.max(0, rawDaysAbsent - excludedHolidayWeeks * 7);
+  const weeksAbsent = Math.floor(daysAbsent / 7);
+  excludedDates.sort();
+
+  return {
+    rawDaysAbsent,
+    daysAbsent,
+    weeksAbsent,
+    excludedHolidayWeeks,
+    excludedHolidayDates: excludedDates
+  };
+}
+
 function buildAttendanceRevocationKeys(registrantId?: string, dateStr?: string, registrantName?: string): string[] {
   const cleanDate = normalizeAttDateKey(dateStr);
   if (!cleanDate) return [];
@@ -2666,11 +2775,17 @@ let inMemoryRegistrants: Registrant[] = [];
 let inMemoryRegistrantsAudited = false;
 let inMemoryBlockedUsers: BlockedUser[] = [];
 let inMemorySiteTextOverrides: Record<string, string> | null = null;
+let inMemoryMeetingHolidays: Record<string, MeetingHolidayEntry> | null = null;
 
-// Multi-tab / cross-window instant broadcast for zero-delay cross-tab synchronization
-const syncChannel = typeof window !== 'undefined' && 'BroadcastChannel' in window 
-  ? new BroadcastChannel('three_youths_sync_bus') 
-  : null;
+// Multi-tab / cross-window instant broadcast for zero-delay cross-tab synchronization (guarded for older iOS WebKit)
+let syncChannel: BroadcastChannel | null = null;
+try {
+  syncChannel = typeof window !== 'undefined' && 'BroadcastChannel' in window
+    ? new BroadcastChannel('three_youths_sync_bus')
+    : null;
+} catch {
+  syncChannel = null;
+}
 
 if (syncChannel) {
   syncChannel.onmessage = () => {
@@ -2772,9 +2887,12 @@ const lastVisitationToggleAt: Record<string, number> = {};
 const lastRegistrantMutationAt: Record<string, number> = {};
 let lastRolePermissionsMutationAt = 0;
 let lastSiteTextsMutationAt = 0;
+let lastMeetingHolidaysMutationAt = 0;
 let localSystemStateUpdatedAt = 0;
 const SITE_TEXTS_UPDATED_AT_KEY = 'three_youths_site_texts_updated_at';
 const lastClientCloudflarePresenceAt: Record<string, number> = {};
+
+let localAssignmentsUpdatedAt = 0;
 
 function getLocalVisitationModeUpdatedAt(): number {
   try {
@@ -2791,6 +2909,33 @@ function markLocalVisitationModeUpdated(ts: number = Date.now()): void {
   try {
     safeStorage.setItem(VISITATION_MODE_UPDATED_AT_KEY, String(ts));
   } catch {}
+}
+
+function getLocalAssignmentsUpdatedAt(): number {
+  try {
+    const persisted = Number(safeStorage.getItem(ASSIGNMENTS_UPDATED_AT_KEY) || 0);
+    return Math.max(localAssignmentsUpdatedAt, isNaN(persisted) ? 0 : persisted);
+  } catch {
+    return localAssignmentsUpdatedAt;
+  }
+}
+
+function markLocalAssignmentsUpdated(ts: number = Date.now()): void {
+  localAssignmentsUpdatedAt = ts;
+  lastAssignmentMutationAt = ts;
+  try {
+    safeStorage.setItem(ASSIGNMENTS_UPDATED_AT_KEY, String(ts));
+  } catch {}
+}
+
+function getLocalDeletedAssignmentIds(): string[] {
+  try {
+    const raw = safeStorage.getItem(DELETED_ASSIGNMENTS_STORAGE_KEY);
+    const parsed = raw ? JSON.parse(raw) : [];
+    return Array.isArray(parsed) ? parsed.filter(Boolean).map(String) : [];
+  } catch {
+    return [];
+  }
 }
 
 function getLocalSiteTextsUpdatedAt(): number {
@@ -2811,6 +2956,26 @@ function markLocalSiteTextsMutated(ts: number = Date.now()): void {
 
 export function isSiteTextsMutationLocked(): boolean {
   return Date.now() - getLocalSiteTextsUpdatedAt() < 25000;
+}
+
+function getLocalMeetingHolidaysUpdatedAt(): number {
+  try {
+    const persisted = Number(safeStorage.getItem(MEETING_HOLIDAYS_UPDATED_AT_KEY) || 0);
+    return Math.max(lastMeetingHolidaysMutationAt, isNaN(persisted) ? 0 : persisted);
+  } catch {
+    return lastMeetingHolidaysMutationAt;
+  }
+}
+
+function markLocalMeetingHolidaysMutated(ts: number = Date.now()): void {
+  lastMeetingHolidaysMutationAt = ts;
+  try {
+    safeStorage.setItem(MEETING_HOLIDAYS_UPDATED_AT_KEY, String(ts));
+  } catch {}
+}
+
+export function isMeetingHolidaysMutationLocked(): boolean {
+  return Date.now() - lastMeetingHolidaysMutationAt < 12000;
 }
 
 export function isVisitationModeLocked(): boolean {
@@ -2896,7 +3061,10 @@ async function syncSystemStateToCloudflareOwner(): Promise<void> {
     const isOwnerActive = storageService.isCommunityOwnerLoggedIn();
     const mode = safeStorage.getItem(ACTIVE_VISITATION_MODE_STORAGE_KEY) === 'special' ? 'special' : 'general';
     const rawAsgn = safeStorage.getItem(ASSIGNMENTS_STORAGE_KEY);
-    const assignments = mode === 'general' ? [] : (rawAsgn ? JSON.parse(rawAsgn) : []);
+    const parsedAsgn = rawAsgn ? JSON.parse(rawAsgn) : [];
+    const assignments = mode === 'general' && (!Array.isArray(parsedAsgn) || parsedAsgn.length === 0) ? [] : (Array.isArray(parsedAsgn) ? parsedAsgn : []);
+    const deletedAssignmentIds = getLocalDeletedAssignmentIds();
+    const assignmentsUpdatedAt = getLocalAssignmentsUpdatedAt();
     const rawSpecVisited = safeStorage.getItem(SPECIAL_VISITED_STORAGE_KEY);
     const specialVisited = rawSpecVisited ? JSON.parse(rawSpecVisited) : {};
     const rawDelNotes = safeStorage.getItem(DELETED_VISITATION_NOTES_STORAGE_KEY);
@@ -2948,9 +3116,10 @@ async function syncSystemStateToCloudflareOwner(): Promise<void> {
     const ownerPermissionsPayload: any = {
       ...ROLE_PERMISSIONS.community_owner,
       __systemVisitationMode: mode,
-      __systemVisitationModeUpdatedAt: getLocalVisitationModeUpdatedAt() || nowTs,
+      __systemVisitationModeUpdatedAt: getLocalVisitationModeUpdatedAt(),
       __systemFridayStamps: storageService.getFridayStampsMap(),
       __systemAssignments: Array.isArray(assignments) ? assignments : [],
+      __systemAssignmentsUpdatedAt: assignmentsUpdatedAt,
       __systemSpecialVisited: specialVisited && typeof specialVisited === 'object' ? specialVisited : {},
       __systemVisitationNotes: notes,
       __systemDeletedNoteIds: Array.from(delNotesSet),
@@ -2974,6 +3143,8 @@ async function syncSystemStateToCloudflareOwner(): Promise<void> {
       __systemAttendanceSession: storageService.getAttendanceSession(),
       __systemSiteTextOverrides: siteTextOverrides && typeof siteTextOverrides === 'object' ? siteTextOverrides : {},
       __systemSiteTextsUpdatedAt: lastSiteTextsMutationAt || nowTs,
+      __systemMeetingHolidays: storageService.getMeetingHolidays(),
+      __systemMeetingHolidaysUpdatedAt: getLocalMeetingHolidaysUpdatedAt() || nowTs,
       __systemStateUpdatedAt: nowTs
     };
 
@@ -2996,11 +3167,13 @@ async function syncSystemStateToCloudflareOwner(): Promise<void> {
         attendance: storageService.getAttendanceRecords(),
         attendanceSession: storageService.getAttendanceSession(),
         assignments: Array.isArray(assignments) ? assignments : [],
+        assignmentsUpdatedAt,
+        deletedAssignmentIds,
         specialVisitedMembers: specialVisited && typeof specialVisited === 'object' ? specialVisited : {},
         visitationNotes: notes,
         deletedVisitationNoteIds: Array.from(delNotesSet),
         visitationMode: mode || 'general',
-        visitationModeUpdatedAt: getLocalVisitationModeUpdatedAt() || nowTs,
+        visitationModeUpdatedAt: getLocalVisitationModeUpdatedAt(),
         fridayStamps: storageService.getFridayStampsMap(),
         blockedUsers: inMemoryBlockedUsers || [],
         deletedAttendanceIds: Array.from(storageService.getDeletedAttendanceIds()),
@@ -3008,7 +3181,9 @@ async function syncSystemStateToCloudflareOwner(): Promise<void> {
         deletedAnnouncementIds: Array.isArray(deletedAnnIds) ? deletedAnnIds : [],
         revokedStamps: storageService.getRevokedStamps(),
         rolePermissions: rolePerms,
-        siteTextOverrides: siteTextOverrides && typeof siteTextOverrides === 'object' ? siteTextOverrides : {}
+        siteTextOverrides: siteTextOverrides && typeof siteTextOverrides === 'object' ? siteTextOverrides : {},
+        meetingHolidays: storageService.getMeetingHolidays(),
+        meetingHolidaysUpdatedAt: getLocalMeetingHolidaysUpdatedAt() || nowTs
       }).catch(() => {});
     }
   } catch {
@@ -3446,6 +3621,17 @@ function applyRemoteOwnerSystemState(rawOwner: any): boolean {
           }
           changed = true;
         }
+      }
+    }
+
+    if (
+      !isMeetingHolidaysMutationLocked() &&
+      perms.__systemMeetingHolidays &&
+      typeof perms.__systemMeetingHolidays === 'object'
+    ) {
+      const remHolidayTs = Number(perms.__systemMeetingHolidaysUpdatedAt || 0);
+      if (storageService.mergeIncomingMeetingHolidays(perms.__systemMeetingHolidays, remHolidayTs)) {
+        changed = true;
       }
     }
 
@@ -4082,6 +4268,16 @@ function startServerSSE(): void {
             }
             break;
           }
+
+          case 'MEETING_HOLIDAYS_UPDATED': {
+            const { meetingHolidays, updatedAt } = parsed.data || {};
+            if (!isMeetingHolidaysMutationLocked() && meetingHolidays && typeof meetingHolidays === 'object') {
+              if (storageService.mergeIncomingMeetingHolidays(meetingHolidays, Number(updatedAt || Date.now()), true)) {
+                notifySyncListeners();
+              }
+            }
+            break;
+          }
         }
       } catch (err) {
         console.warn('[SSE Realtime] Message processing error:', err);
@@ -4282,6 +4478,13 @@ function startCloudflareRealtime(): void {
         notifySyncListeners();
         return;
       }
+      if (msg.type === 'meeting_holidays_sync' && msg.meetingHolidays && typeof msg.meetingHolidays === 'object') {
+        const incTs = Number(msg.updatedAt || msg.at || Date.now());
+        if (storageService.mergeIncomingMeetingHolidays(msg.meetingHolidays, incTs, true)) {
+          notifySyncListeners();
+        }
+        return;
+      }
       if (msg.type === 'blocked_users_sync' && Array.isArray(msg.blockedUsers)) {
         inMemoryBlockedUsers = msg.blockedUsers;
         try {
@@ -4291,9 +4494,13 @@ function startCloudflareRealtime(): void {
         notifySyncListeners();
         return;
       }
+      if (msg.type === 'ws_reconnected') {
+        storageService.fetchLatestServerData(false).then(() => notifySyncListeners()).catch(() => {});
+        return;
+      }
       if (msg.type === 'visitation_mode_live_sync') {
         const incMode = msg.mode;
-        const incTs = Number(msg.updatedAt || 0);
+        const incTs = Number(msg.updatedAt || msg.at || Date.now());
         const locTs = getLocalVisitationModeUpdatedAt();
         if ((incMode === 'general' || incMode === 'special') && incTs >= locTs) {
           markLocalVisitationModeUpdated(incTs);
@@ -4303,6 +4510,49 @@ function startCloudflareRealtime(): void {
           }
           notifySyncListeners();
         }
+        return;
+      }
+      if (msg.type === 'assignments_live_sync') {
+        const incTs = Number(msg.updatedAt || msg.at || Date.now());
+        const locTs = getLocalAssignmentsUpdatedAt();
+        if (incTs >= locTs) {
+          markLocalAssignmentsUpdated(incTs);
+          if (msg.mode === 'special' || msg.mode === 'general') {
+            const incModeTs = Number(msg.modeUpdatedAt || incTs);
+            if (incModeTs >= getLocalVisitationModeUpdatedAt()) {
+              markLocalVisitationModeUpdated(incModeTs);
+              safeStorage.setItem(ACTIVE_VISITATION_MODE_STORAGE_KEY, msg.mode);
+            }
+          }
+          if (Array.isArray(msg.assignments)) {
+            safeStorage.setItem(ASSIGNMENTS_STORAGE_KEY, JSON.stringify(msg.assignments));
+          }
+          if (msg.specialVisitedMembers && typeof msg.specialVisitedMembers === 'object') {
+            safeStorage.setItem(SPECIAL_VISITED_STORAGE_KEY, JSON.stringify(msg.specialVisitedMembers));
+          }
+          notifySyncListeners();
+        }
+        return;
+      }
+      if (msg.type === 'visitation_notes_sync') {
+        if (Array.isArray(msg.deletedVisitationNoteIds)) {
+          const curDelRaw = safeStorage.getItem(DELETED_VISITATION_NOTES_STORAGE_KEY);
+          const curDel: string[] = curDelRaw ? JSON.parse(curDelRaw) : [];
+          const delSet = new Set([...(Array.isArray(curDel) ? curDel : []), ...msg.deletedVisitationNoteIds]);
+          safeStorage.setItem(DELETED_VISITATION_NOTES_STORAGE_KEY, JSON.stringify(Array.from(delSet)));
+        }
+        if (Array.isArray(msg.visitationNotes)) {
+          const curDel = storageService.getDeletedVisitationNoteIds();
+          const clean = msg.visitationNotes.filter((n: any) => n && n.id && !curDel.has(n.id));
+          safeStorage.setItem(VISITATION_NOTES_STORAGE_KEY, JSON.stringify(clean));
+          if (msg.targetMemberId) {
+            storageService.syncMemberNotesFromVisitationNotes(msg.targetMemberId);
+          } else {
+            const uniqueIds = Array.from(new Set(clean.map((n: any) => n.memberId).filter(Boolean)));
+            uniqueIds.slice(0, 30).forEach((mid: any) => storageService.syncMemberNotesFromVisitationNotes(String(mid)));
+          }
+        }
+        notifySyncListeners();
         return;
       }
       if (msg.type === 'attendance_sync' && Array.isArray(msg.records)) {
@@ -4965,6 +5215,169 @@ export const storageService = {
     return !!(map[key] || map[bareKey]);
   },
 
+  getMeetingHolidays(): Record<string, MeetingHolidayEntry> {
+    if (inMemoryMeetingHolidays !== null) {
+      return { ...inMemoryMeetingHolidays };
+    }
+    try {
+      const raw = safeStorage.getItem(MEETING_HOLIDAYS_STORAGE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          const cleanMap: Record<string, MeetingHolidayEntry> = {};
+          Object.entries(parsed).forEach(([k, val]: [string, any]) => {
+            const cleanDate = normalizeAttDateKey(val?.date || k);
+            if (!cleanDate || !/^\d{4}-\d{2}-\d{2}$/.test(cleanDate)) return;
+            cleanMap[cleanDate] = {
+              date: cleanDate,
+              reason: String(val?.reason || 'إجازة رسمية للاجتماع').trim() || 'إجازة رسمية للاجتماع',
+              updatedAt: Number(val?.updatedAt || 0),
+              updatedBy: val?.updatedBy ? String(val.updatedBy) : undefined
+            };
+          });
+          inMemoryMeetingHolidays = cleanMap;
+          return { ...cleanMap };
+        }
+      }
+    } catch {}
+    inMemoryMeetingHolidays = {};
+    return {};
+  },
+
+  getHolidayEntry(dateStr: string): MeetingHolidayEntry | null {
+    const clean = normalizeAttDateKey(dateStr);
+    if (!clean) return null;
+    const map = this.getMeetingHolidays();
+    return map[clean] || null;
+  },
+
+  isHolidayDate(dateStr: string): boolean {
+    return Boolean(this.getHolidayEntry(dateStr));
+  },
+
+  mergeIncomingMeetingHolidays(
+    incoming: Record<string, MeetingHolidayEntry> | null | undefined,
+    incomingUpdatedAt?: number,
+    forceAccept = false
+  ): boolean {
+    if (!incoming || typeof incoming !== 'object' || Array.isArray(incoming)) return false;
+    try {
+      const incTs = Number(incomingUpdatedAt || 0);
+      const localTs = getLocalMeetingHolidaysUpdatedAt();
+      if (!forceAccept && isMeetingHolidaysMutationLocked() && incTs <= localTs) {
+        return false;
+      }
+      if (!forceAccept && incTs > 0 && localTs > 0 && incTs < localTs) {
+        return false;
+      }
+      if (!forceAccept && incTs === 0 && localTs > 0) {
+        return false;
+      }
+      const cleanIncoming: Record<string, MeetingHolidayEntry> = {};
+      Object.entries(incoming).forEach(([k, val]: [string, any]) => {
+        if (!val || typeof val !== 'object') return;
+        const cleanDate = normalizeAttDateKey(val.date || k);
+        if (!cleanDate || !/^\d{4}-\d{2}-\d{2}$/.test(cleanDate)) return;
+        cleanIncoming[cleanDate] = {
+          date: cleanDate,
+          reason: String(val.reason || 'إجازة رسمية للاجتماع').trim() || 'إجازة رسمية للاجتماع',
+          updatedAt: Number(val.updatedAt || incTs || Date.now()),
+          updatedBy: val.updatedBy ? String(val.updatedBy) : undefined
+        };
+      });
+      const current = this.getMeetingHolidays();
+      if (JSON.stringify(current) !== JSON.stringify(cleanIncoming)) {
+        inMemoryMeetingHolidays = cleanIncoming;
+        safeStorage.setItem(MEETING_HOLIDAYS_STORAGE_KEY, JSON.stringify(cleanIncoming));
+        if (incTs > localTs) {
+          markLocalMeetingHolidaysMutated(incTs);
+        }
+        return true;
+      }
+      if (incTs > localTs) {
+        markLocalMeetingHolidaysMutated(incTs);
+      }
+    } catch {}
+    return false;
+  },
+
+  async setHolidayDate(
+    dateStr: string,
+    isHoliday: boolean,
+    reason?: string,
+    updatedBy?: string
+  ): Promise<Record<string, MeetingHolidayEntry>> {
+    const cleanDate = normalizeAttDateKey(dateStr);
+    const current = this.getMeetingHolidays();
+    if (!cleanDate || !/^\d{4}-\d{2}-\d{2}$/.test(cleanDate)) {
+      return current;
+    }
+
+    const nowTs = Date.now();
+    const next: Record<string, MeetingHolidayEntry> = { ...current };
+    if (isHoliday) {
+      next[cleanDate] = {
+        date: cleanDate,
+        reason: (reason || '').trim() || current[cleanDate]?.reason || 'إجازة رسمية للاجتماع',
+        updatedAt: nowTs,
+        updatedBy: (updatedBy || '').trim() || undefined
+      };
+    } else {
+      delete next[cleanDate];
+    }
+
+    inMemoryMeetingHolidays = next;
+    markLocalMeetingHolidaysMutated(nowTs);
+    safeStorage.setItem(MEETING_HOLIDAYS_STORAGE_KEY, JSON.stringify(next));
+    invalidateCloudflareEdgeVersion();
+
+    broadcastCloudflareRealtime({
+      type: 'meeting_holidays_sync',
+      meetingHolidays: next,
+      updatedAt: nowTs,
+      date: cleanDate,
+      isHoliday
+    });
+
+    notifySyncListeners();
+
+    await Promise.allSettled([
+      pushStateSliceToCloudflareD1('meeting_holidays', {
+        meetingHolidays: next,
+        meetingHolidaysUpdatedAt: nowTs,
+        updatedAt: nowTs
+      }),
+      syncSystemStateToCloudflareOwner(),
+      ...(isExpressBackendAvailable !== false && !isSameOriginCloudflareWorkerHost()
+        ? [
+            fetch('/api/data', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                meetingHolidays: next,
+                meetingHolidaysUpdatedAt: nowTs
+              })
+            })
+          ]
+        : [])
+    ]);
+
+    return next;
+  },
+
+  async toggleHolidayDate(
+    dateStr: string,
+    reason?: string,
+    updatedBy?: string
+  ): Promise<{ isHoliday: boolean; holidays: Record<string, MeetingHolidayEntry> }> {
+    const currentlyHoliday = this.isHolidayDate(dateStr);
+    const holidays = await this.setHolidayDate(dateStr, !currentlyHoliday, reason, updatedBy);
+    return {
+      isHoliday: !currentlyHoliday,
+      holidays
+    };
+  },
+
   isDatabaseConnected(): boolean {
     return isCloudflareConnected;
   },
@@ -5205,23 +5618,23 @@ export const storageService = {
     const needInitialForce = needsV35AttReset || this.getRegistrants().length <= 2;
     this.fetchLatestServerData(needInitialForce).then(() => notifySyncListeners()).catch(() => {});
 
-    // 3. Throttled Wake-Up Sync (max once per 4 seconds so focus + visibilitychange + pageshow never triple-fire!)
+    // 3. Throttled Wake-Up Sync (iOS Safari BFCache / Lock / Tab-Switch recovery + WebSocket zombie ping-check)
     let lastWakeupSyncAt = Date.now();
     const triggerImmediateWakeupSync = (force = false) => {
       if (isPollingFrozen()) return;
       if (typeof document !== 'undefined' && document.hidden) return;
       const now = Date.now();
-      if (!force && now - lastWakeupSyncAt < 4000) return;
+      if (!force && now - lastWakeupSyncAt < 3000) return;
       lastWakeupSyncAt = now;
       invalidateCloudflareEdgeVersion();
       startCloudflareRealtime();
-      this.fetchLatestServerData(false).then(() => notifySyncListeners()).catch(() => {});
+      pingAndVerifyCloudflareRealtime();
+      this.fetchLatestServerData(force).then(() => notifySyncListeners()).catch(() => {});
     };
 
-    window.addEventListener('pageshow', (ev) => {
-      if ((ev as PageTransitionEvent).persisted) {
-        triggerImmediateWakeupSync(false);
-      }
+    window.addEventListener('pageshow', () => {
+      // Unconditionally verify WebSocket & sync on iOS Safari pageshow (persisted OR fresh wake from sleep)
+      triggerImmediateWakeupSync(true);
     });
 
     document.addEventListener('visibilitychange', () => {
@@ -5815,20 +6228,95 @@ export const storageService = {
           }
 
           if (d1Data.visitationMode === 'general' || d1Data.visitationMode === 'special') {
-            const incModeTs = Number(d1Data.visitationModeUpdatedAt || 0);
+            const incModeTs = Number(d1Data.visitationModeUpdatedAt || d1Data.assignmentsUpdatedAt || 0);
             const locModeTs = getLocalVisitationModeUpdatedAt();
-            if (incModeTs > 0 && incModeTs >= locModeTs) {
+            const hasIncomingAssignments = Array.isArray(d1Data.assignments) && d1Data.assignments.length > 0;
+            const resolvedIncomingMode = hasIncomingAssignments && d1Data.visitationMode === 'general' && Number(d1Data.assignmentsUpdatedAt || 0) >= Number(d1Data.visitationModeUpdatedAt || 0)
+              ? 'special'
+              : d1Data.visitationMode;
+            const canApplyMode = incModeTs > 0
+              ? incModeTs >= locModeTs
+              : (!isVisitationModeLocked() && (locModeTs === 0 || hasIncomingAssignments));
+            if (canApplyMode) {
               const curMode = safeStorage.getItem(ACTIVE_VISITATION_MODE_STORAGE_KEY);
               if (incModeTs > locModeTs) {
                 markLocalVisitationModeUpdated(incModeTs);
               }
-              if (curMode !== d1Data.visitationMode) {
-                safeStorage.setItem(ACTIVE_VISITATION_MODE_STORAGE_KEY, d1Data.visitationMode);
-                if (d1Data.visitationMode === 'general') {
+              if (curMode !== resolvedIncomingMode) {
+                safeStorage.setItem(ACTIVE_VISITATION_MODE_STORAGE_KEY, resolvedIncomingMode);
+                if (resolvedIncomingMode === 'general' && !hasIncomingAssignments) {
                   safeStorage.setItem(ASSIGNMENTS_STORAGE_KEY, JSON.stringify([]));
                 }
                 hasLocalChanges = true;
               }
+            }
+          }
+
+          // Special Assignments, Special Visited Map, & Visitation Notes direct ingestion from Cloudflare D1 (Step 1)
+          if (Array.isArray(d1Data.deletedAssignmentIds) && d1Data.deletedAssignmentIds.length > 0) {
+            const curDel = getLocalDeletedAssignmentIds();
+            const delSet = new Set<string>([...curDel, ...d1Data.deletedAssignmentIds.map(String)]);
+            if (delSet.size !== curDel.length) {
+              safeStorage.setItem(DELETED_ASSIGNMENTS_STORAGE_KEY, JSON.stringify(Array.from(delSet)));
+            }
+          }
+
+          if (!isAssignmentsLocked()) {
+            const incAsgnTs = Number(d1Data.assignmentsUpdatedAt || d1Data.visitationModeUpdatedAt || 0);
+            const locAsgnTs = getLocalAssignmentsUpdatedAt();
+            const currentAssignmentsStr = safeStorage.getItem(ASSIGNMENTS_STORAGE_KEY) || '[]';
+            let localAsgnArr: any[] = [];
+            try { localAsgnArr = JSON.parse(currentAssignmentsStr) || []; } catch { localAsgnArr = []; }
+
+            if (Array.isArray(d1Data.assignments)) {
+              const canApplyAssignments =
+                incAsgnTs > locAsgnTs ||
+                (incAsgnTs === locAsgnTs && (d1Data.assignments.length > 0 || safeStorage.getItem(ACTIVE_VISITATION_MODE_STORAGE_KEY) === 'general')) ||
+                (localAsgnArr.length === 0 && d1Data.assignments.length > 0);
+              if (canApplyAssignments) {
+                const nextAsgnStr = JSON.stringify(d1Data.assignments);
+                if (incAsgnTs > locAsgnTs) {
+                  markLocalAssignmentsUpdated(incAsgnTs);
+                }
+                if (currentAssignmentsStr !== nextAsgnStr) {
+                  safeStorage.setItem(ASSIGNMENTS_STORAGE_KEY, nextAsgnStr);
+                  hasLocalChanges = true;
+                }
+                if (d1Data.assignments.length > 0 && safeStorage.getItem(ACTIVE_VISITATION_MODE_STORAGE_KEY) !== 'special' && !isVisitationModeLocked()) {
+                  safeStorage.setItem(ACTIVE_VISITATION_MODE_STORAGE_KEY, 'special');
+                  hasLocalChanges = true;
+                }
+              }
+            }
+
+            if (d1Data.specialVisitedMembers && typeof d1Data.specialVisitedMembers === 'object') {
+              const rawSpecLocal = safeStorage.getItem(SPECIAL_VISITED_STORAGE_KEY) || '{}';
+              const nextSpecStr = JSON.stringify(d1Data.specialVisitedMembers);
+              if (rawSpecLocal !== nextSpecStr) {
+                safeStorage.setItem(SPECIAL_VISITED_STORAGE_KEY, nextSpecStr);
+                hasLocalChanges = true;
+              }
+            }
+          }
+
+          if (Array.isArray(d1Data.deletedVisitationNoteIds) && d1Data.deletedVisitationNoteIds.length > 0) {
+            const rawDel = safeStorage.getItem(DELETED_VISITATION_NOTES_STORAGE_KEY);
+            const localDelArr: string[] = rawDel ? JSON.parse(rawDel) : [];
+            const delSet = new Set<string>([...(Array.isArray(localDelArr) ? localDelArr : []), ...d1Data.deletedVisitationNoteIds]);
+            if (delSet.size !== (Array.isArray(localDelArr) ? localDelArr.length : 0)) {
+              safeStorage.setItem(DELETED_VISITATION_NOTES_STORAGE_KEY, JSON.stringify(Array.from(delSet)));
+              hasLocalChanges = true;
+            }
+          }
+
+          if (Date.now() - lastNotesMutationAt >= 4000 && Array.isArray(d1Data.visitationNotes)) {
+            const delSet = this.getDeletedVisitationNoteIds();
+            const cleanNotes = d1Data.visitationNotes.filter((n: any) => n && n.id && !delSet.has(n.id));
+            const rawNotes = safeStorage.getItem(VISITATION_NOTES_STORAGE_KEY) || '[]';
+            const nextNotesStr = JSON.stringify(cleanNotes);
+            if (rawNotes !== nextNotesStr) {
+              safeStorage.setItem(VISITATION_NOTES_STORAGE_KEY, nextNotesStr);
+              hasLocalChanges = true;
             }
           }
 
@@ -5972,6 +6460,13 @@ export const storageService = {
                 }
                 hasLocalChanges = true;
               }
+            }
+          }
+
+          if (!isMeetingHolidaysMutationLocked() && d1Data.meetingHolidays && typeof d1Data.meetingHolidays === 'object') {
+            const remHolidayTs = Number(d1Data.meetingHolidaysUpdatedAt || 0);
+            if (this.mergeIncomingMeetingHolidays(d1Data.meetingHolidays, remHolidayTs)) {
+              hasLocalChanges = true;
             }
           }
         }
@@ -6631,6 +7126,12 @@ export const storageService = {
                 }
                 hasLocalChanges = true;
               }
+            }
+          }
+          if (!isMeetingHolidaysMutationLocked() && serverData.meetingHolidays && typeof serverData.meetingHolidays === 'object') {
+            const remHolidayTs = Number(serverData.meetingHolidaysUpdatedAt || 0);
+            if (this.mergeIncomingMeetingHolidays(serverData.meetingHolidays, remHolidayTs)) {
+              hasLocalChanges = true;
             }
           }
           }
@@ -9314,13 +9815,17 @@ export const storageService = {
   setActiveVisitationMode(mode: 'general' | 'special'): void {
     const nowTs = Date.now();
     markLocalVisitationModeUpdated(nowTs);
+    markLocalAssignmentsUpdated(nowTs);
     localSystemStateUpdatedAt = nowTs;
     safeStorage.setItem(ACTIVE_VISITATION_MODE_STORAGE_KEY, mode);
     if (mode === 'general') {
-      lastAssignmentMutationAt = nowTs;
       safeStorage.setItem(ASSIGNMENTS_STORAGE_KEY, JSON.stringify([]));
     }
     notifySyncListeners();
+
+    const assignmentsNow = this.getSpecialAssignments();
+    const specialVisitedNow = this.getSpecialVisitedMembers();
+    const deletedAssignmentIdsNow = getLocalDeletedAssignmentIds();
 
     // Instant live WebSocket broadcast to all servants' phones (< 30ms)
     broadcastCloudflareRealtime({
@@ -9328,11 +9833,27 @@ export const storageService = {
       mode,
       updatedAt: nowTs
     });
+    broadcastCloudflareRealtime({
+      type: 'assignments_live_sync',
+      assignments: mode === 'general' ? [] : assignmentsNow,
+      specialVisitedMembers: specialVisitedNow,
+      mode,
+      updatedAt: nowTs,
+      modeUpdatedAt: nowTs
+    });
 
-    // Sync to Cloudflare D1 owner record permissions JSONB (100% cross-device & cross-container sync)
+    // Immediate 0ms D1 special_assignments slice push + system_bundle sync
+    pushStateSliceToCloudflareD1('special_assignments', {
+      visitationMode: mode,
+      visitationModeUpdatedAt: nowTs,
+      assignments: mode === 'general' ? [] : assignmentsNow,
+      assignmentsUpdatedAt: nowTs,
+      specialVisitedMembers: specialVisitedNow,
+      deletedAssignmentIds: deletedAssignmentIdsNow
+    }).catch(() => {});
     syncSystemStateToCloudflareOwner().catch(() => {});
 
-    // Instant central server sync & SSE broadcast across all phones with monotonic updatedAt
+    // Instant Worker/Express API sync & broadcast across all phones with monotonic updatedAt
     fetch('/api/visitation-mode', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -9349,15 +9870,37 @@ export const storageService = {
   },
 
   saveSpecialAssignments(assignments: SpecialAssignment[]): void {
-    lastAssignmentMutationAt = Date.now();
-    localSystemStateUpdatedAt = Date.now();
+    const nowTs = Date.now();
+    markLocalAssignmentsUpdated(nowTs);
+    localSystemStateUpdatedAt = nowTs;
     safeStorage.setItem(ASSIGNMENTS_STORAGE_KEY, JSON.stringify(assignments));
+    const currentMode = safeStorage.getItem(ACTIVE_VISITATION_MODE_STORAGE_KEY) === 'special' ? 'special' : 'general';
     notifySyncListeners();
+
+    const specialVisitedNow = this.getSpecialVisitedMembers();
+    const deletedAssignmentIdsNow = getLocalDeletedAssignmentIds();
+
+    broadcastCloudflareRealtime({
+      type: 'assignments_live_sync',
+      assignments,
+      specialVisitedMembers: specialVisitedNow,
+      mode: currentMode,
+      updatedAt: nowTs,
+      modeUpdatedAt: getLocalVisitationModeUpdatedAt()
+    });
+    pushStateSliceToCloudflareD1('special_assignments', {
+      visitationMode: currentMode,
+      visitationModeUpdatedAt: getLocalVisitationModeUpdatedAt(),
+      assignments,
+      assignmentsUpdatedAt: nowTs,
+      specialVisitedMembers: specialVisitedNow,
+      deletedAssignmentIds: deletedAssignmentIdsNow
+    }).catch(() => {});
     syncSystemStateToCloudflareOwner().catch(() => {});
     fetch('/api/assignments', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ assignments })
+      body: JSON.stringify({ assignments, mode: currentMode, updatedAt: nowTs, replaceAll: true })
     }).catch(err => console.warn('Could not sync assignments to server:', err));
   },
 
@@ -9377,10 +9920,29 @@ export const storageService = {
   },
 
   saveSpecialVisitedMembers(map: Record<string, SpecialVisitedRecord>): void {
-    lastAssignmentMutationAt = Date.now();
-    localSystemStateUpdatedAt = Date.now();
+    const nowTs = Date.now();
+    markLocalAssignmentsUpdated(nowTs);
+    localSystemStateUpdatedAt = nowTs;
     safeStorage.setItem(SPECIAL_VISITED_STORAGE_KEY, JSON.stringify(map));
+    const currentMode = safeStorage.getItem(ACTIVE_VISITATION_MODE_STORAGE_KEY) === 'special' ? 'special' : 'general';
+    const assignmentsNow = this.getSpecialAssignments();
     notifySyncListeners();
+    broadcastCloudflareRealtime({
+      type: 'assignments_live_sync',
+      assignments: assignmentsNow,
+      specialVisitedMembers: map,
+      mode: currentMode,
+      updatedAt: nowTs,
+      modeUpdatedAt: getLocalVisitationModeUpdatedAt()
+    });
+    pushStateSliceToCloudflareD1('special_assignments', {
+      visitationMode: currentMode,
+      visitationModeUpdatedAt: getLocalVisitationModeUpdatedAt(),
+      assignments: assignmentsNow,
+      assignmentsUpdatedAt: nowTs,
+      specialVisitedMembers: map,
+      deletedAssignmentIds: getLocalDeletedAssignmentIds()
+    }).catch(() => {});
     syncSystemStateToCloudflareOwner().catch(() => {});
   },
 
@@ -9393,12 +9955,30 @@ export const storageService = {
     }
     try {
       const assignments: SpecialAssignment[] = JSON.parse(raw);
+      if (!Array.isArray(assignments)) return [];
       const nonMemberRoles = new Set(['servant', 'service_secretary', 'meeting_secretary', 'community_manager', 'community_owner', 'priest']);
       const allRegs = this.getRegistrants();
-      const validMemberIds = new Set(allRegs.filter(r => r.role === 'member' && !nonMemberRoles.has(r.role)).map(r => r.id));
+      // During cold boot on iPhone before registrants array hydrates, DO NOT strip assignedMemberIds!
+      if (!allRegs || allRegs.length === 0) {
+        return assignments;
+      }
+      const validMemberLookup = new Set<string>();
+      allRegs.forEach(r => {
+        if (!r || r.role !== 'member' || nonMemberRoles.has(r.role)) return;
+        const base = getBaseMemberId(r.id);
+        const bare = base.replace(/^reg_member_/, '');
+        validMemberLookup.add(r.id);
+        validMemberLookup.add(base);
+        validMemberLookup.add(bare);
+        if ((r as any).originalId) validMemberLookup.add(String((r as any).originalId));
+      });
       return assignments.map(a => ({
         ...a,
-        assignedMemberIds: (a.assignedMemberIds || []).filter(id => validMemberIds.has(id))
+        assignedMemberIds: (a.assignedMemberIds || []).filter(id => {
+          const base = getBaseMemberId(id);
+          const bare = base.replace(/^reg_member_/, '');
+          return validMemberLookup.has(id) || validMemberLookup.has(base) || validMemberLookup.has(bare);
+        })
       }));
     } catch {
       return [];
@@ -9409,7 +9989,8 @@ export const storageService = {
     servantId: string, 
     servantName: string, 
     memberCount: number = 3, 
-    periodDays: number = 14
+    periodDays: number = 14,
+    manualMemberIds?: string[]
   ): SpecialAssignment {
     const all = this.getRegistrants();
     const servant = all.find(r => r.id === servantId || r.fullName === servantName);
@@ -9436,67 +10017,82 @@ export const storageService = {
       return completedInSpecialSystem.has(m.id);
     };
 
-    // 1. Filter candidates: active youth members matching the servant's gender (strictly makhdomeen only)
     const nonMemberRoles = new Set(['servant', 'service_secretary', 'meeting_secretary', 'community_manager', 'community_owner', 'priest']);
-    const candidates = all.filter(r => 
-      r.id !== servantId && 
-      r.role === 'member' && 
-      !nonMemberRoles.has(r.role) &&
-      r.status === 'active' &&
-      r.gender === servantGender
-    );
-
-    // 2. Select distinct youths: STRICTLY exclude youths in Special Visitation's "تم افتقادهم" first
-    const unvisitedInSpecial = candidates.filter(r => !isVisitedInSpecial(r));
-    const freshUnassigned = unvisitedInSpecial.filter(r => !pastAssignedIds.has(r.id) && !currentlyAssignedInSpecial.has(r.id));
-    const freshUnvisited = unvisitedInSpecial.filter(r => !pastAssignedIds.has(r.id));
     let selectedIds: string[] = [];
+    const isManualSelection = Array.isArray(manualMemberIds) && manualMemberIds.length > 0;
 
-    if (freshUnassigned.length >= memberCount) {
-      const shuffled = [...freshUnassigned].sort(() => Math.random() - 0.5);
-      selectedIds = shuffled.slice(0, memberCount).map(r => r.id);
-    } else if (freshUnvisited.length >= memberCount) {
-      const shuffled = [...freshUnvisited].sort(() => Math.random() - 0.5);
-      selectedIds = shuffled.slice(0, memberCount).map(r => r.id);
-    } else {
-      // Take all fresh unvisited, then other unvisited in Special Visitation
-      const picked = new Set(freshUnvisited.map(r => r.id));
-      const remainingUnvisited = unvisitedInSpecial.filter(r => !picked.has(r.id));
-      const shuffledRemainingUnvisited = [...remainingUnvisited].sort(() => Math.random() - 0.5);
-      const combinedUnvisited = [...freshUnvisited.map(r => r.id), ...shuffledRemainingUnvisited.map(r => r.id)];
-
-      if (combinedUnvisited.length >= memberCount) {
-        selectedIds = combinedUnvisited.slice(0, memberCount);
-      } else {
-        // If not enough unvisited youths exist in Special Visitation, fill remainder from least recently visited in Special Visitation
-        combinedUnvisited.forEach(id => picked.add(id));
-        const recycledCandidates = candidates
-          .filter(r => !picked.has(r.id))
-          .sort((a, b) => {
-            const aTime = specialVisitedMap[a.id]?.visitedAt ? new Date(specialVisitedMap[a.id].visitedAt).getTime() : 0;
-            const bTime = specialVisitedMap[b.id]?.visitedAt ? new Date(specialVisitedMap[b.id].visitedAt).getTime() : 0;
-            return aTime - bTime;
-          });
-        selectedIds = [...combinedUnvisited, ...recycledCandidates.slice(0, memberCount - combinedUnvisited.length).map(r => r.id)];
-      }
+    if (isManualSelection) {
+      const validIdSet = new Set(
+        all
+          .filter(r => r && r.id !== servantId && r.role === 'member' && !nonMemberRoles.has(r.role) && r.status === 'active')
+          .map(r => r.id)
+      );
+      selectedIds = Array.from(new Set(manualMemberIds!.filter(id => validIdSet.has(id))));
     }
 
-    // Fallback if no same-gender members exist (very rare)
     if (selectedIds.length === 0) {
-      const anyCandidates = all.filter(r => 
+      // 1. Filter candidates: active youth members matching the servant's gender (strictly makhdomeen only)
+      const candidates = all.filter(r => 
         r.id !== servantId && 
         r.role === 'member' && 
         !nonMemberRoles.has(r.role) &&
-        r.status === 'active'
+        r.status === 'active' &&
+        r.gender === servantGender
       );
-      const shuffled = [...anyCandidates].sort(() => Math.random() - 0.5);
-      selectedIds = shuffled.slice(0, memberCount).map(r => r.id);
+
+      // 2. Select distinct youths: STRICTLY exclude youths in Special Visitation's "تم افتقادهم" first
+      const unvisitedInSpecial = candidates.filter(r => !isVisitedInSpecial(r));
+      const freshUnassigned = unvisitedInSpecial.filter(r => !pastAssignedIds.has(r.id) && !currentlyAssignedInSpecial.has(r.id));
+      const freshUnvisited = unvisitedInSpecial.filter(r => !pastAssignedIds.has(r.id));
+
+      if (freshUnassigned.length >= memberCount) {
+        const shuffled = [...freshUnassigned].sort(() => Math.random() - 0.5);
+        selectedIds = shuffled.slice(0, memberCount).map(r => r.id);
+      } else if (freshUnvisited.length >= memberCount) {
+        const shuffled = [...freshUnvisited].sort(() => Math.random() - 0.5);
+        selectedIds = shuffled.slice(0, memberCount).map(r => r.id);
+      } else {
+        // Take all fresh unvisited, then other unvisited in Special Visitation
+        const picked = new Set(freshUnvisited.map(r => r.id));
+        const remainingUnvisited = unvisitedInSpecial.filter(r => !picked.has(r.id));
+        const shuffledRemainingUnvisited = [...remainingUnvisited].sort(() => Math.random() - 0.5);
+        const combinedUnvisited = [...freshUnvisited.map(r => r.id), ...shuffledRemainingUnvisited.map(r => r.id)];
+
+        if (combinedUnvisited.length >= memberCount) {
+          selectedIds = combinedUnvisited.slice(0, memberCount);
+        } else {
+          // If not enough unvisited youths exist in Special Visitation, fill remainder from least recently visited in Special Visitation
+          combinedUnvisited.forEach(id => picked.add(id));
+          const recycledCandidates = candidates
+            .filter(r => !picked.has(r.id))
+            .sort((a, b) => {
+              const aTime = specialVisitedMap[a.id]?.visitedAt ? new Date(specialVisitedMap[a.id].visitedAt).getTime() : 0;
+              const bTime = specialVisitedMap[b.id]?.visitedAt ? new Date(specialVisitedMap[b.id].visitedAt).getTime() : 0;
+              return aTime - bTime;
+            });
+          selectedIds = [...combinedUnvisited, ...recycledCandidates.slice(0, memberCount - combinedUnvisited.length).map(r => r.id)];
+        }
+      }
+
+      // Fallback if no same-gender members exist (very rare)
+      if (selectedIds.length === 0) {
+        const anyCandidates = all.filter(r => 
+          r.id !== servantId && 
+          r.role === 'member' && 
+          !nonMemberRoles.has(r.role) &&
+          r.status === 'active'
+        );
+        const shuffled = [...anyCandidates].sort(() => Math.random() - 0.5);
+        selectedIds = shuffled.slice(0, memberCount).map(r => r.id);
+      }
     }
 
     const now = new Date();
     const endDate = new Date(now.getTime() + periodDays * 24 * 60 * 60 * 1000);
 
     const updatedHistory = Array.from(new Set([...Array.from(pastAssignedIds), ...selectedIds]));
+    const linkSlug = buildServantLinkSlug(servant?.fullName || servantName, servant?.uniqueCode || servantId, servant?.role);
+    const accessToken = generateSpecialLinkToken();
 
     const newAssignment: SpecialAssignment = {
       id: `asgn_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
@@ -9509,31 +10105,62 @@ export const storageService = {
       startDate: now.toISOString(),
       endDate: endDate.toISOString(),
       periodDays,
-      status: 'active'
+      status: 'active',
+      accessToken,
+      linkSlug,
+      linkVersion: 1,
+      selectionMode: isManualSelection ? 'manual' : 'random'
     };
 
-    lastAssignmentMutationAt = Date.now();
-    lastModeMutationAt = Date.now();
-    localSystemStateUpdatedAt = Date.now();
+    const nowTs = Date.now();
+    markLocalAssignmentsUpdated(nowTs);
+    markLocalVisitationModeUpdated(nowTs);
+    localSystemStateUpdatedAt = nowTs;
     allAssignments.unshift(newAssignment);
     safeStorage.setItem(ASSIGNMENTS_STORAGE_KEY, JSON.stringify(allAssignments));
     safeStorage.setItem(ACTIVE_VISITATION_MODE_STORAGE_KEY, 'special');
     notifySyncListeners();
 
-    // Persist to Cloudflare D1 owner permissions JSONB for instant cross-device sync
+    const specialVisitedNow = this.getSpecialVisitedMembers();
+    const deletedAssignmentIdsNow = getLocalDeletedAssignmentIds();
+
+    // 1. Instant WebSocket broadcast (< 30ms) so servant's iPhone updates without even refreshing
+    broadcastCloudflareRealtime({
+      type: 'visitation_mode_live_sync',
+      mode: 'special',
+      updatedAt: nowTs
+    });
+    broadcastCloudflareRealtime({
+      type: 'assignments_live_sync',
+      assignments: allAssignments,
+      specialVisitedMembers: specialVisitedNow,
+      mode: 'special',
+      updatedAt: nowTs,
+      modeUpdatedAt: nowTs
+    });
+
+    // 2. Persist immediately (0ms debounce) to Cloudflare D1 special_assignments slice & owner bundle
+    pushStateSliceToCloudflareD1('special_assignments', {
+      visitationMode: 'special',
+      visitationModeUpdatedAt: nowTs,
+      assignments: allAssignments,
+      assignmentsUpdatedAt: nowTs,
+      specialVisitedMembers: specialVisitedNow,
+      deletedAssignmentIds: deletedAssignmentIdsNow
+    }).catch(() => {});
     syncSystemStateToCloudflareOwner().catch(() => {});
 
-    // Instant central server sync & SSE broadcast so it appears on servant's phone immediately
+    // 3. Instant central server/worker sync & broadcast so it appears on servant's phone immediately
     fetch('/api/assignments', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ assignments: allAssignments, newAssignment })
+      body: JSON.stringify({ assignments: allAssignments, newAssignment, mode: 'special', updatedAt: nowTs })
     }).catch(err => console.warn('Could not sync assignments to server:', err));
 
     fetch('/api/visitation-mode', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ mode: 'special' })
+      body: JSON.stringify({ mode: 'special', updatedAt: nowTs })
     }).catch(err => console.warn('Could not sync visitation mode to server:', err));
 
     // Automated Push Notification & System In-App Alert ONLY for the assigned servant (NEVER community owner)
@@ -9640,6 +10267,7 @@ export const storageService = {
     const now = new Date();
     const endDate = new Date(now.getTime() + target.periodDays * 24 * 60 * 60 * 1000);
     const updatedHistory = Array.from(new Set([...Array.from(pastAssignedIds), ...selectedIds]));
+    const nextLinkSlug = target.linkSlug || buildServantLinkSlug(servant?.fullName || target.servantName, servant?.uniqueCode || target.servantId, servant?.role);
 
     const updated: SpecialAssignment = {
       ...target,
@@ -9649,22 +10277,48 @@ export const storageService = {
       historyMemberIds: updatedHistory,
       startDate: now.toISOString(),
       endDate: endDate.toISOString(),
-      status: 'active'
+      status: 'active',
+      accessToken: generateSpecialLinkToken(),
+      linkSlug: nextLinkSlug,
+      linkVersion: (target.linkVersion || 1) + 1,
+      selectionMode: 'random'
     };
 
-    lastAssignmentMutationAt = Date.now();
-    localSystemStateUpdatedAt = Date.now();
+    const nowTs = Date.now();
+    markLocalAssignmentsUpdated(nowTs);
+    markLocalVisitationModeUpdated(nowTs);
+    localSystemStateUpdatedAt = nowTs;
     const nextList = assignments.map(a => a.id === assignmentId ? updated : a);
     safeStorage.setItem(ASSIGNMENTS_STORAGE_KEY, JSON.stringify(nextList));
+    safeStorage.setItem(ACTIVE_VISITATION_MODE_STORAGE_KEY, 'special');
     notifySyncListeners();
 
+    const specialVisitedNow = this.getSpecialVisitedMembers();
+    const deletedAssignmentIdsNow = getLocalDeletedAssignmentIds();
+
+    broadcastCloudflareRealtime({
+      type: 'assignments_live_sync',
+      assignments: nextList,
+      specialVisitedMembers: specialVisitedNow,
+      mode: 'special',
+      updatedAt: nowTs,
+      modeUpdatedAt: getLocalVisitationModeUpdatedAt()
+    });
+    pushStateSliceToCloudflareD1('special_assignments', {
+      visitationMode: 'special',
+      visitationModeUpdatedAt: getLocalVisitationModeUpdatedAt(),
+      assignments: nextList,
+      assignmentsUpdatedAt: nowTs,
+      specialVisitedMembers: specialVisitedNow,
+      deletedAssignmentIds: deletedAssignmentIdsNow
+    }).catch(() => {});
     syncSystemStateToCloudflareOwner().catch(() => {});
 
     // Instant central server sync & SSE broadcast
     fetch('/api/assignments', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ assignments: nextList, newAssignment: updated })
+      body: JSON.stringify({ assignments: nextList, newAssignment: updated, mode: 'special', updatedAt: nowTs })
     }).catch(err => console.warn('Could not sync assignments to server:', err));
 
     // Automated Push Notification & System In-App Alert for rotation ONLY for the assigned servant
@@ -9704,10 +10358,154 @@ export const storageService = {
     return updated;
   },
 
+  updateSpecialAssignmentMembers(
+    assignmentId: string,
+    memberIds: string[],
+    periodDays?: number
+  ): SpecialAssignment | null {
+    const assignments = this.getSpecialAssignments();
+    const target = assignments.find(a => a.id === assignmentId);
+    if (!target) return null;
+
+    const all = this.getRegistrants();
+    const nonMemberRoles = new Set(['servant', 'service_secretary', 'meeting_secretary', 'community_manager', 'community_owner', 'priest']);
+    const validIdSet = new Set(
+      all
+        .filter(r => r && r.id !== target.servantId && r.role === 'member' && !nonMemberRoles.has(r.role) && r.status !== 'cancelled' && r.status !== 'blocked')
+        .map(r => r.id)
+    );
+    const cleanSelectedIds = Array.from(new Set((memberIds || []).filter(id => validIdSet.has(id))));
+    if (cleanSelectedIds.length === 0) return null;
+
+    const selectedSet = new Set(cleanSelectedIds);
+    const retainedCompleted = (target.completedMemberIds || []).filter(cid => selectedSet.has(cid));
+    const retainedDetails: Record<string, { visitedBy: string; visitedAt: string }> = {};
+    retainedCompleted.forEach(cid => {
+      if (target.completedDetails?.[cid]) {
+        retainedDetails[cid] = target.completedDetails[cid];
+      }
+    });
+
+    const servant = all.find(r => r.id === target.servantId || r.fullName === target.servantName);
+    const nextPeriodDays = periodDays && periodDays > 0 ? periodDays : target.periodDays;
+    const now = new Date();
+    const endDate = new Date(now.getTime() + nextPeriodDays * 24 * 60 * 60 * 1000);
+    const updatedHistory = Array.from(new Set([...(target.historyMemberIds || []), ...(target.assignedMemberIds || []), ...cleanSelectedIds]));
+    const nextLinkSlug = target.linkSlug || buildServantLinkSlug(servant?.fullName || target.servantName, servant?.uniqueCode || target.servantId, servant?.role);
+
+    const updated: SpecialAssignment = {
+      ...target,
+      assignedMemberIds: cleanSelectedIds,
+      completedMemberIds: retainedCompleted,
+      completedDetails: retainedDetails,
+      historyMemberIds: updatedHistory,
+      startDate: now.toISOString(),
+      endDate: endDate.toISOString(),
+      periodDays: nextPeriodDays,
+      status: 'active',
+      accessToken: generateSpecialLinkToken(),
+      linkSlug: nextLinkSlug,
+      linkVersion: (target.linkVersion || 1) + 1,
+      selectionMode: 'manual'
+    };
+
+    const nowTs = Date.now();
+    markLocalAssignmentsUpdated(nowTs);
+    markLocalVisitationModeUpdated(nowTs);
+    localSystemStateUpdatedAt = nowTs;
+    const nextList = assignments.map(a => a.id === assignmentId ? updated : a);
+    safeStorage.setItem(ASSIGNMENTS_STORAGE_KEY, JSON.stringify(nextList));
+    safeStorage.setItem(ACTIVE_VISITATION_MODE_STORAGE_KEY, 'special');
+    notifySyncListeners();
+
+    const specialVisitedNow = this.getSpecialVisitedMembers();
+    const deletedAssignmentIdsNow = getLocalDeletedAssignmentIds();
+
+    broadcastCloudflareRealtime({
+      type: 'assignments_live_sync',
+      assignments: nextList,
+      specialVisitedMembers: specialVisitedNow,
+      mode: 'special',
+      updatedAt: nowTs,
+      modeUpdatedAt: getLocalVisitationModeUpdatedAt()
+    });
+    pushStateSliceToCloudflareD1('special_assignments', {
+      visitationMode: 'special',
+      visitationModeUpdatedAt: getLocalVisitationModeUpdatedAt(),
+      assignments: nextList,
+      assignmentsUpdatedAt: nowTs,
+      specialVisitedMembers: specialVisitedNow,
+      deletedAssignmentIds: deletedAssignmentIdsNow
+    }).catch(() => {});
+    syncSystemStateToCloudflareOwner().catch(() => {});
+
+    fetch('/api/assignments', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ assignments: nextList, newAssignment: updated, mode: 'special', updatedAt: nowTs, replaceAll: true })
+    }).catch(err => console.warn('Could not sync updated assignment to server:', err));
+
+    return updated;
+  },
+
+  regenerateSpecialAssignmentLink(assignmentId: string): SpecialAssignment | null {
+    const assignments = this.getSpecialAssignments();
+    const target = assignments.find(a => a.id === assignmentId);
+    if (!target) return null;
+
+    const all = this.getRegistrants();
+    const servant = all.find(r => r.id === target.servantId || r.fullName === target.servantName);
+    const nextLinkSlug = buildServantLinkSlug(servant?.fullName || target.servantName, servant?.uniqueCode || target.servantId, servant?.role);
+    const updated: SpecialAssignment = {
+      ...target,
+      accessToken: generateSpecialLinkToken(),
+      linkSlug: nextLinkSlug,
+      linkVersion: (target.linkVersion || 0) + 1
+    };
+
+    const nowTs = Date.now();
+    markLocalAssignmentsUpdated(nowTs);
+    localSystemStateUpdatedAt = nowTs;
+    const nextList = assignments.map(a => a.id === assignmentId ? updated : a);
+    safeStorage.setItem(ASSIGNMENTS_STORAGE_KEY, JSON.stringify(nextList));
+    notifySyncListeners();
+
+    const specialVisitedNow = this.getSpecialVisitedMembers();
+    const currentMode = safeStorage.getItem(ACTIVE_VISITATION_MODE_STORAGE_KEY) === 'special' ? 'special' : 'general';
+    const deletedAssignmentIdsNow = getLocalDeletedAssignmentIds();
+
+    broadcastCloudflareRealtime({
+      type: 'assignments_live_sync',
+      assignments: nextList,
+      specialVisitedMembers: specialVisitedNow,
+      mode: currentMode,
+      updatedAt: nowTs,
+      modeUpdatedAt: getLocalVisitationModeUpdatedAt()
+    });
+    pushStateSliceToCloudflareD1('special_assignments', {
+      visitationMode: currentMode,
+      visitationModeUpdatedAt: getLocalVisitationModeUpdatedAt(),
+      assignments: nextList,
+      assignmentsUpdatedAt: nowTs,
+      specialVisitedMembers: specialVisitedNow,
+      deletedAssignmentIds: deletedAssignmentIdsNow
+    }).catch(() => {});
+    syncSystemStateToCloudflareOwner().catch(() => {});
+
+    fetch('/api/assignments', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ assignments: nextList, newAssignment: updated, mode: currentMode, updatedAt: nowTs, replaceAll: true })
+    }).catch(() => {});
+
+    return updated;
+  },
+
   toggleSpecialAssignmentMemberVisited(assignmentId: string, memberId: string, servantName?: string): boolean {
-    lastAssignmentMutationAt = Date.now();
-    lastVisitationToggleAt[memberId] = Date.now();
-    localSystemStateUpdatedAt = Date.now();
+    const nowTs = Date.now();
+    markLocalAssignmentsUpdated(nowTs);
+    lastVisitationToggleAt[memberId] = nowTs;
+    localSystemStateUpdatedAt = nowTs;
 
     const assignments = this.getSpecialAssignments();
     const target = assignments.find(a => a.id === assignmentId);
@@ -9749,8 +10547,25 @@ export const storageService = {
     const nextList = assignments.map(a => a.id === assignmentId ? updatedAssignment : a);
     safeStorage.setItem(ASSIGNMENTS_STORAGE_KEY, JSON.stringify(nextList));
     safeStorage.setItem(SPECIAL_VISITED_STORAGE_KEY, JSON.stringify(specialVisitedMap));
+    const currentMode = safeStorage.getItem(ACTIVE_VISITATION_MODE_STORAGE_KEY) === 'special' ? 'special' : 'general';
     notifySyncListeners();
 
+    broadcastCloudflareRealtime({
+      type: 'assignments_live_sync',
+      assignments: nextList,
+      specialVisitedMembers: specialVisitedMap,
+      mode: currentMode,
+      updatedAt: nowTs,
+      modeUpdatedAt: getLocalVisitationModeUpdatedAt()
+    });
+    pushStateSliceToCloudflareD1('special_assignments', {
+      visitationMode: currentMode,
+      visitationModeUpdatedAt: getLocalVisitationModeUpdatedAt(),
+      assignments: nextList,
+      assignmentsUpdatedAt: nowTs,
+      specialVisitedMembers: specialVisitedMap,
+      deletedAssignmentIds: getLocalDeletedAssignmentIds()
+    }).catch(() => {});
     syncSystemStateToCloudflareOwner().catch(() => {});
 
     // Call atomic toggle endpoint on server for immediate multi-device sync (Strictly Special Visitation database)
@@ -9763,7 +10578,7 @@ export const storageService = {
       fetch('/api/assignments', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ assignments: nextList, newAssignment: updatedAssignment })
+        body: JSON.stringify({ assignments: nextList, newAssignment: updatedAssignment, updatedAt: nowTs })
       }).catch(() => {});
     });
 
@@ -9771,9 +10586,10 @@ export const storageService = {
   },
 
   toggleSpecialVisitedMemberDirect(memberId: string, servantName: string): boolean {
-    lastAssignmentMutationAt = Date.now();
-    lastVisitationToggleAt[memberId] = Date.now();
-    localSystemStateUpdatedAt = Date.now();
+    const nowTs = Date.now();
+    markLocalAssignmentsUpdated(nowTs);
+    lastVisitationToggleAt[memberId] = nowTs;
+    localSystemStateUpdatedAt = nowTs;
 
     const specialVisitedMap = { ...this.getSpecialVisitedMembers() };
     const assignments = this.getSpecialAssignments();
@@ -9811,7 +10627,25 @@ export const storageService = {
 
     safeStorage.setItem(SPECIAL_VISITED_STORAGE_KEY, JSON.stringify(specialVisitedMap));
     safeStorage.setItem(ASSIGNMENTS_STORAGE_KEY, JSON.stringify(nextAssignments));
+    const currentMode = safeStorage.getItem(ACTIVE_VISITATION_MODE_STORAGE_KEY) === 'special' ? 'special' : 'general';
     notifySyncListeners();
+
+    broadcastCloudflareRealtime({
+      type: 'assignments_live_sync',
+      assignments: nextAssignments,
+      specialVisitedMembers: specialVisitedMap,
+      mode: currentMode,
+      updatedAt: nowTs,
+      modeUpdatedAt: getLocalVisitationModeUpdatedAt()
+    });
+    pushStateSliceToCloudflareD1('special_assignments', {
+      visitationMode: currentMode,
+      visitationModeUpdatedAt: getLocalVisitationModeUpdatedAt(),
+      assignments: nextAssignments,
+      assignmentsUpdatedAt: nowTs,
+      specialVisitedMembers: specialVisitedMap,
+      deletedAssignmentIds: getLocalDeletedAssignmentIds()
+    }).catch(() => {});
     syncSystemStateToCloudflareOwner().catch(() => {});
 
     fetch('/api/visitation/toggle-special', {
@@ -9824,19 +10658,40 @@ export const storageService = {
   },
 
   deleteSpecialAssignment(assignmentId: string): void {
-    lastAssignmentMutationAt = Date.now();
-    localSystemStateUpdatedAt = Date.now();
+    const nowTs = Date.now();
+    markLocalAssignmentsUpdated(nowTs);
+    localSystemStateUpdatedAt = nowTs;
+    const delIds = Array.from(new Set([...getLocalDeletedAssignmentIds(), assignmentId]));
+    safeStorage.setItem(DELETED_ASSIGNMENTS_STORAGE_KEY, JSON.stringify(delIds));
     const list = this.getSpecialAssignments().filter(a => a.id !== assignmentId);
     safeStorage.setItem(ASSIGNMENTS_STORAGE_KEY, JSON.stringify(list));
+    const currentMode = safeStorage.getItem(ACTIVE_VISITATION_MODE_STORAGE_KEY) === 'special' ? 'special' : 'general';
+    const specialVisitedNow = this.getSpecialVisitedMembers();
     notifySyncListeners();
 
+    broadcastCloudflareRealtime({
+      type: 'assignments_live_sync',
+      assignments: list,
+      specialVisitedMembers: specialVisitedNow,
+      mode: currentMode,
+      updatedAt: nowTs,
+      modeUpdatedAt: getLocalVisitationModeUpdatedAt()
+    });
+    pushStateSliceToCloudflareD1('special_assignments', {
+      visitationMode: currentMode,
+      visitationModeUpdatedAt: getLocalVisitationModeUpdatedAt(),
+      assignments: list,
+      assignmentsUpdatedAt: nowTs,
+      specialVisitedMembers: specialVisitedNow,
+      deletedAssignmentIds: delIds
+    }).catch(() => {});
     syncSystemStateToCloudflareOwner().catch(() => {});
 
     fetch(`/api/assignments/${encodeURIComponent(assignmentId)}`, { method: 'DELETE' }).catch(() => {});
     fetch('/api/assignments', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ assignments: list })
+      body: JSON.stringify({ assignments: list, deletedAssignmentIds: delIds, updatedAt: nowTs, replaceAll: true })
     }).catch(err => console.warn('Could not sync assignments to server:', err));
   },
 
@@ -11017,10 +11872,14 @@ export const storageService = {
       }
     }
 
+    const holidaysMap = this.getMeetingHolidays();
+
     const fridayStatusMap: Record<number, { 
       isAttended: boolean; 
       isStampRevoked: boolean; 
       hasAttendanceRecord: boolean; 
+      isHoliday?: boolean;
+      holidayReason?: string;
       record?: AttendanceRecord; 
       formattedDate: string; 
       dateStr: string 
@@ -11029,6 +11888,8 @@ export const storageService = {
     let attendedCount = 0;
 
     fridays.forEach(f => {
+      const holidayEntry = holidaysMap[f.dateStr];
+      const isHoliday = Boolean(holidayEntry);
       // Match attendance record either on exact Friday date OR mapped to this Friday from the same week
       const match = records.find(r => r.date === f.dateStr || resolveActiveFridayForDate(r.date) === f.dateStr);
       const stampKey = `${cleanId}_${f.dateStr}`;
@@ -11064,6 +11925,8 @@ export const storageService = {
           isAttended: true,
           isStampRevoked: false,
           hasAttendanceRecord: Boolean(match),
+          isHoliday,
+          holidayReason: holidayEntry?.reason,
           record: match,
           formattedDate: f.formattedDate,
           dateStr: f.dateStr
@@ -11073,6 +11936,8 @@ export const storageService = {
           isAttended: false,
           isStampRevoked: true,
           hasAttendanceRecord: true,
+          isHoliday,
+          holidayReason: holidayEntry?.reason,
           record: match,
           formattedDate: f.formattedDate,
           dateStr: f.dateStr
@@ -11082,18 +11947,25 @@ export const storageService = {
           isAttended: false,
           isStampRevoked: Boolean(hasVersionedStamp && !stampEntry!.stamped),
           hasAttendanceRecord: false,
+          isHoliday,
+          holidayReason: holidayEntry?.reason,
           formattedDate: f.formattedDate,
           dateStr: f.dateStr
         };
       }
     });
 
+    const activeRequiredFridays = fridays.filter(f => !holidaysMap[f.dateStr]);
+    const isCompletedAllFridays = activeRequiredFridays.length > 0 && activeRequiredFridays.every(
+      f => Boolean(fridayStatusMap[f.fridayIndex]?.isAttended)
+    );
+
     return {
       fridays,
-      totalFridaysCount: fridays.length,
+      totalFridaysCount: activeRequiredFridays.length,
       attendedFridaysCount: attendedCount,
       attendedDates,
-      isCompletedAllFridays: attendedCount === fridays.length && fridays.length > 0,
+      isCompletedAllFridays,
       fridayStatusMap
     };
   },
@@ -11127,11 +11999,11 @@ export const storageService = {
     recent: { member: Registrant; daysUntil: number; targetDateStr: string }[];
     last: { member: Registrant; daysAgo: number; targetDateStr: string }[];
   } {
-    // Current date in Cairo (Africa/Cairo)
-    const cairoNow = new Date(new Date().toLocaleString("en-US", { timeZone: "Africa/Cairo" }));
-    const currentYear = cairoNow.getFullYear();
-    const currentMonth = cairoNow.getMonth(); // 0-indexed
-    const currentDay = cairoNow.getDate();
+    // Current date in Cairo (Africa/Cairo) - iOS Safari safe
+    const cairoParts = getCairoNowParts();
+    const currentYear = cairoParts.year;
+    const currentMonth = cairoParts.month - 1; // 0-indexed
+    const currentDay = cairoParts.day;
 
     // Zero out time for clean day diffs
     const todayZero = new Date(currentYear, currentMonth, currentDay).getTime();
@@ -11494,8 +12366,7 @@ export const storageService = {
       return !ann.targetAudience || ann.targetAudience === 'all';
     }
 
-    const cairoDate = new Date(new Date().toLocaleString("en-US", { timeZone: "Africa/Cairo" }));
-    const todayStr = `${cairoDate.getFullYear()}-${String(cairoDate.getMonth() + 1).padStart(2, '0')}-${String(cairoDate.getDate()).padStart(2, '0')}`;
+    const todayStr = getCairoNowParts().isoDate;
     const targetDate = ann.targetDate || todayStr;
 
     if (!ann.targetAudience || ann.targetAudience === 'all') {
@@ -11915,8 +12786,7 @@ export const storageService = {
   },
 
   getAbsentMembersForDate(dateStr?: string): Registrant[] {
-    const cairoDate = new Date(new Date().toLocaleString("en-US", { timeZone: "Africa/Cairo" }));
-    const targetDate = dateStr || `${cairoDate.getFullYear()}-${String(cairoDate.getMonth() + 1).padStart(2, '0')}-${String(cairoDate.getDate()).padStart(2, '0')}`;
+    const targetDate = dateStr || getCairoNowParts().isoDate;
     const all = this.getRegistrants().filter(r => r.status === 'active');
     const records = this.getAttendanceRecords().filter(a => a.date === targetDate);
     const attendedIds = new Set(records.map(r => r.registrantId));
@@ -11924,8 +12794,7 @@ export const storageService = {
   },
 
   getAttendedMembersForDate(dateStr?: string): Registrant[] {
-    const cairoDate = new Date(new Date().toLocaleString("en-US", { timeZone: "Africa/Cairo" }));
-    const targetDate = dateStr || `${cairoDate.getFullYear()}-${String(cairoDate.getMonth() + 1).padStart(2, '0')}-${String(cairoDate.getDate()).padStart(2, '0')}`;
+    const targetDate = dateStr || getCairoNowParts().isoDate;
     const all = this.getRegistrants().filter(r => r.status === 'active');
     const records = this.getAttendanceRecords().filter(a => a.date === targetDate);
     const attendedIds = new Set(records.map(r => r.registrantId));
@@ -12059,18 +12928,30 @@ export const storageService = {
     this.syncMemberNotesFromVisitationNotes(data.memberId);
 
     notifySyncListeners();
+    broadcastCloudflareRealtime({
+      type: 'visitation_notes_sync',
+      visitationNotes: list,
+      deletedVisitationNoteIds: Array.from(this.getDeletedVisitationNoteIds()),
+      at: Date.now()
+    });
     syncSystemStateToCloudflareOwner().catch(() => {});
 
-    // Instant central server sync & SSE broadcast for all devices
+    // Instant central server / worker sync & broadcast for all devices
+    const notesPayload = JSON.stringify({
+      notes: list,
+      newNote,
+      deletedNoteIds: Array.from(this.getDeletedVisitationNoteIds())
+    });
     fetch('/api/notes', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        notes: list,
-        newNote,
-        deletedNoteIds: Array.from(this.getDeletedVisitationNoteIds())
-      })
-    }).catch(err => console.warn('Could not sync visitation notes to server:', err));
+      body: notesPayload
+    }).catch(() => {});
+    fetch('/api/visitation-notes', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: notesPayload
+    }).catch(() => {});
 
     return newNote;
   },
@@ -12098,9 +12979,16 @@ export const storageService = {
     }
 
     notifySyncListeners();
+    broadcastCloudflareRealtime({
+      type: 'visitation_notes_sync',
+      visitationNotes: filtered,
+      deletedVisitationNoteIds: Array.from(delSet),
+      at: Date.now()
+    });
     syncSystemStateToCloudflareOwner().catch(() => {});
 
     fetch(`/api/notes/${encodeURIComponent(id)}`, { method: 'DELETE' }).catch(() => {});
+    fetch(`/api/visitation-notes/${encodeURIComponent(id)}`, { method: 'DELETE' }).catch(() => {});
     return true;
   },
 
@@ -13453,3 +14341,80 @@ export function exportToCSV(filename: string, rows: Record<string, string | numb
   link.click();
   document.body.removeChild(link);
 }
+
+export const OFFICIAL_PUBLIC_ORIGIN = 'https://3fetyayouth.online';
+
+const ARABIC_TO_LATIN_MAP: Record<string, string> = {
+  'ا': 'a', 'أ': 'a', 'إ': 'e', 'آ': 'a', 'ى': 'a',
+  'ب': 'b', 'ت': 't', 'ث': 'th', 'ج': 'g', 'ح': 'h',
+  'خ': 'kh', 'د': 'd', 'ذ': 'z', 'ر': 'r', 'ز': 'z',
+  'س': 's', 'ش': 'sh', 'ص': 's', 'ض': 'd', 'ط': 't',
+  'ظ': 'z', 'ع': 'a', 'غ': 'gh', 'ف': 'f', 'ق': 'q',
+  'ك': 'k', 'ل': 'l', 'م': 'm', 'ن': 'n', 'ه': 'h',
+  'ة': 'a', 'و': 'w', 'ؤ': 'o', 'ي': 'y', 'ئ': 'y',
+  'ء': '', 'ـ': ''
+};
+
+export function generateSpecialLinkToken(): string {
+  const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789';
+  let randomPart = '';
+  try {
+    if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
+      const bytes = new Uint8Array(22);
+      crypto.getRandomValues(bytes);
+      for (let i = 0; i < bytes.length; i++) {
+        randomPart += alphabet[bytes[i] % alphabet.length];
+      }
+      return `vt_${randomPart}`;
+    }
+  } catch {}
+  for (let i = 0; i < 22; i++) {
+    randomPart += alphabet[Math.floor(Math.random() * alphabet.length)];
+  }
+  return `vt_${randomPart}`;
+}
+
+export function buildServantLinkSlug(servantName: string, servantCodeOrId?: string, role?: UserRole): string {
+  const rawName = String(servantName || '').trim();
+  const cleanName = rawName.replace(/^(أ\.|أستاذ|أ\/|أبونا)\s*/g, '').trim();
+  let transliterated = '';
+  for (const ch of cleanName.toLowerCase()) {
+    if (ARABIC_TO_LATIN_MAP[ch] !== undefined) {
+      transliterated += ARABIC_TO_LATIN_MAP[ch];
+    } else if (/[a-z0-9]/.test(ch)) {
+      transliterated += ch;
+    } else if (/[\s_-]/.test(ch)) {
+      transliterated += '-';
+    }
+  }
+  const baseSlug = transliterated
+    .replace(/-+/g, '-')
+    .replace(/^-|-$/g, '')
+    .slice(0, 28);
+  const prefixed = role === 'priest' ? `abouna-${baseSlug || 'priest'}` : (baseSlug || 'servant');
+  const codePart = String(servantCodeOrId || '')
+    .toLowerCase()
+    .replace(/^reg_member_/i, '')
+    .replace(/[^a-z0-9]+/g, '')
+    .slice(0, 10);
+  const full = codePart ? `${prefixed}-${codePart}` : prefixed;
+  return full.replace(/-+/g, '-').replace(/^-|-$/g, '') || 'servant';
+}
+
+export function buildSpecialAssignmentUrl(
+  assignment: Pick<SpecialAssignment, 'servantName' | 'servantId' | 'accessToken' | 'linkSlug'>,
+  servantCodeOrId?: string,
+  role?: UserRole,
+  useCurrentOrigin = false
+): string {
+  if (!assignment?.accessToken) return '';
+  const slug =
+    assignment.linkSlug ||
+    buildServantLinkSlug(assignment.servantName, servantCodeOrId || assignment.servantId, role);
+  const origin =
+    useCurrentOrigin && typeof window !== 'undefined' && window.location?.origin
+      ? window.location.origin
+      : OFFICIAL_PUBLIC_ORIGIN;
+  return `${origin}/eftekad/${encodeURIComponent(slug)}/${encodeURIComponent(assignment.accessToken)}`;
+}
+

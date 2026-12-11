@@ -1367,6 +1367,9 @@ async function buildMasterRegistrantsUnion(env, incomingList = [], persistIfExpa
               "d1_state:site_texts",
               "d1_state:role_permissions",
               "d1_state:attendance_session",
+              "d1_state:special_assignments",
+              "d1_state:meeting_holidays",
+              "d1_state:site_texts",
               "d1_state:test_ping"
             ]);
             const listed = await kvStore.list({ limit: 200 });
@@ -5772,6 +5775,8 @@ async function handleApiRequest(request, env, url, ctx = /** @type {any} */ (nul
       "kahoot_bundle",
       "role_permissions",
       "attendance_session",
+      "special_assignments",
+      "meeting_holidays",
       "site_texts"
     ];
     for (const sk of sliceKeys) {
@@ -5849,6 +5854,41 @@ async function handleApiRequest(request, env, url, ctx = /** @type {any} */ (nul
             } else {
               const masterUnion = await buildMasterRegistrantsUnion(env, cleanIncoming, false);
               rawBodyStr = JSON.stringify(masterUnion);
+            }
+          }
+        } catch {}
+      }
+      // Protect system_bundle from stale client overwrites of visitation mode, assignments, & meetingHolidays
+      if (sliceKey === "system_bundle") {
+        try {
+          const incomingSys = JSON.parse(rawBodyStr);
+          if (incomingSys && typeof incomingSys === "object") {
+            const existingRaw = await getRawSliceFromD1(env, "system_bundle", "{}");
+            const existingSys = existingRaw ? JSON.parse(existingRaw) : {};
+            if (existingSys && typeof existingSys === "object") {
+              const incModeTs = Number(incomingSys.visitationModeUpdatedAt || 0);
+              const extModeTs = Number(existingSys.visitationModeUpdatedAt || 0);
+              const incAsgnTs = Number(incomingSys.assignmentsUpdatedAt || 0);
+              const extAsgnTs = Number(existingSys.assignmentsUpdatedAt || 0);
+              const incHolTs = Number(incomingSys.meetingHolidaysUpdatedAt || 0);
+              const extHolTs = Number(existingSys.meetingHolidaysUpdatedAt || 0);
+
+              if (extModeTs > incModeTs && (existingSys.visitationMode === "general" || existingSys.visitationMode === "special")) {
+                incomingSys.visitationMode = existingSys.visitationMode;
+                incomingSys.visitationModeUpdatedAt = extModeTs;
+              }
+              if (extAsgnTs > incAsgnTs || (extAsgnTs === 0 && incAsgnTs === 0 && Array.isArray(existingSys.assignments) && existingSys.assignments.length > 0 && (!Array.isArray(incomingSys.assignments) || incomingSys.assignments.length === 0) && incomingSys.visitationMode === "special")) {
+                if (Array.isArray(existingSys.assignments)) incomingSys.assignments = existingSys.assignments;
+                if (existingSys.specialVisitedMembers && typeof existingSys.specialVisitedMembers === "object") {
+                  incomingSys.specialVisitedMembers = { ...(incomingSys.specialVisitedMembers || {}), ...existingSys.specialVisitedMembers };
+                }
+                if (extAsgnTs > 0) incomingSys.assignmentsUpdatedAt = extAsgnTs;
+              }
+              if (extHolTs > incHolTs && existingSys.meetingHolidays && typeof existingSys.meetingHolidays === "object") {
+                incomingSys.meetingHolidays = existingSys.meetingHolidays;
+                incomingSys.meetingHolidaysUpdatedAt = extHolTs;
+              }
+              rawBodyStr = JSON.stringify(incomingSys);
             }
           }
         } catch {}
@@ -6295,6 +6335,759 @@ async function handleApiRequest(request, env, url, ctx = /** @type {any} */ (nul
       }),
       { headers: cors }
     );
+  }
+
+  // ============================================================================
+  // SPECIAL VISITATION ASSIGNMENTS, MODE & NOTES ENDPOINTS (100% iPhone / Multi-Device Sync)
+  // ============================================================================
+  async function loadSpecialVisitationState() {
+    const [specRaw, sysRaw] = await Promise.all([
+      getRawSliceFromD1(env, "special_assignments", ""),
+      getRawSliceFromD1(env, "system_bundle", "{}")
+    ]);
+    let spec = {};
+    let sys = {};
+    try { if (specRaw) spec = JSON.parse(specRaw) || {}; } catch {}
+    try { if (sysRaw) sys = JSON.parse(sysRaw) || {}; } catch {}
+    if (!spec || typeof spec !== "object") spec = {};
+    if (!sys || typeof sys !== "object") sys = {};
+
+    const specModeTs = Number(spec.visitationModeUpdatedAt || 0);
+    const sysModeTs = Number(sys.visitationModeUpdatedAt || 0);
+    const mode = specModeTs >= sysModeTs
+      ? (spec.visitationMode === "special" ? "special" : (sys.visitationMode === "special" && specModeTs === 0 ? "special" : "general"))
+      : (sys.visitationMode === "special" ? "special" : "general");
+    const visitationModeUpdatedAt = Math.max(specModeTs, sysModeTs);
+
+    const specAsgnTs = Number(spec.assignmentsUpdatedAt || 0);
+    const sysAsgnTs = Number(sys.assignmentsUpdatedAt || 0);
+    const assignments = specAsgnTs >= sysAsgnTs
+      ? (Array.isArray(spec.assignments) ? spec.assignments : (Array.isArray(sys.assignments) ? sys.assignments : []))
+      : (Array.isArray(sys.assignments) ? sys.assignments : (Array.isArray(spec.assignments) ? spec.assignments : []));
+    const assignmentsUpdatedAt = Math.max(specAsgnTs, sysAsgnTs);
+
+    const specialVisitedMembers = {
+      ...(sys.specialVisitedMembers && typeof sys.specialVisitedMembers === "object" ? sys.specialVisitedMembers : {}),
+      ...(spec.specialVisitedMembers && typeof spec.specialVisitedMembers === "object" ? spec.specialVisitedMembers : {})
+    };
+    const deletedAssignmentIds = Array.from(new Set([
+      ...(Array.isArray(sys.deletedAssignmentIds) ? sys.deletedAssignmentIds : []),
+      ...(Array.isArray(spec.deletedAssignmentIds) ? spec.deletedAssignmentIds : [])
+    ]));
+    return {
+      mode,
+      visitationModeUpdatedAt,
+      assignments: mode === "general" && specModeTs >= assignmentsUpdatedAt && sysModeTs >= assignmentsUpdatedAt ? [] : assignments,
+      assignmentsUpdatedAt,
+      specialVisitedMembers,
+      deletedAssignmentIds,
+      sys
+    };
+  }
+
+  async function saveSpecialVisitationState(nextState, nowTs) {
+    const payload = {
+      visitationMode: nextState.mode,
+      visitationModeUpdatedAt: Number(nextState.visitationModeUpdatedAt || nowTs),
+      assignments: Array.isArray(nextState.assignments) ? nextState.assignments : [],
+      assignmentsUpdatedAt: Number(nextState.assignmentsUpdatedAt || nowTs),
+      specialVisitedMembers: nextState.specialVisitedMembers || {},
+      deletedAssignmentIds: Array.isArray(nextState.deletedAssignmentIds) ? nextState.deletedAssignmentIds : []
+    };
+    const sys = {
+      ...(nextState.sys && typeof nextState.sys === "object" ? nextState.sys : {}),
+      visitationMode: payload.visitationMode,
+      visitationModeUpdatedAt: payload.visitationModeUpdatedAt,
+      assignments: payload.assignments,
+      assignmentsUpdatedAt: payload.assignmentsUpdatedAt,
+      specialVisitedMembers: payload.specialVisitedMembers,
+      deletedAssignmentIds: payload.deletedAssignmentIds
+    };
+    await Promise.all([
+      saveRawSliceToD1(env, "special_assignments", JSON.stringify(payload), nowTs),
+      saveRawSliceToD1(env, "system_bundle", JSON.stringify(sys), nowTs)
+    ]);
+    return payload;
+  }
+
+  if (path === "/api/visitation-mode" && method === "GET") {
+    const st = await loadSpecialVisitationState();
+    return new Response(
+      JSON.stringify({ success: true, mode: st.mode, updatedAt: st.visitationModeUpdatedAt, version: currentVersion }),
+      { headers: cors }
+    );
+  }
+
+  if (path === "/api/visitation-mode" && method === "POST") {
+    return await enqueueWrite(async () => {
+      const b = await request.json().catch(() => ({}));
+      const nowTs = Date.now();
+      const st = await loadSpecialVisitationState();
+      const nextMode = b?.mode === "special" ? "special" : "general";
+      const incTs = Number(b?.updatedAt || nowTs);
+      if (incTs >= st.visitationModeUpdatedAt) {
+        st.mode = nextMode;
+        st.visitationModeUpdatedAt = incTs;
+        if (nextMode === "general") {
+          st.assignments = [];
+          st.assignmentsUpdatedAt = incTs;
+        }
+        await saveSpecialVisitationState(st, nowTs);
+      }
+      const roomNs = env.REALTIME_ROOM || env.REALTIME;
+      if (roomNs) {
+        try {
+          roomNs.get(roomNs.idFromName("main")).rpcBroadcast({
+            type: "visitation_mode_live_sync",
+            mode: st.mode,
+            updatedAt: st.visitationModeUpdatedAt,
+            at: nowTs
+          });
+        } catch {}
+      }
+      return new Response(
+        JSON.stringify({ success: true, mode: st.mode, updatedAt: st.visitationModeUpdatedAt, version: edgeStateVersion }),
+        { headers: cors }
+      );
+    });
+  }
+
+  if (path === "/api/assignments" && method === "GET") {
+    const st = await loadSpecialVisitationState();
+    return new Response(
+      JSON.stringify({
+        success: true,
+        assignments: st.assignments,
+        specialVisitedMembers: st.specialVisitedMembers,
+        mode: st.mode,
+        updatedAt: st.assignmentsUpdatedAt,
+        modeUpdatedAt: st.visitationModeUpdatedAt,
+        version: currentVersion
+      }),
+      { headers: cors }
+    );
+  }
+
+  if (path === "/api/assignments" && method === "POST") {
+    return await enqueueWrite(async () => {
+      const b = await request.json().catch(() => ({}));
+      const nowTs = Date.now();
+      const st = await loadSpecialVisitationState();
+      const reqMode = b?.mode;
+      const newAsgn = b?.newAssignment && typeof b.newAssignment === "object" ? b.newAssignment : null;
+      const incTs = Number(b?.updatedAt || nowTs);
+
+      if (reqMode === "general" || reqMode === "special") {
+        st.mode = reqMode;
+        st.visitationModeUpdatedAt = Math.max(st.visitationModeUpdatedAt, incTs);
+        if (reqMode === "general" && !newAsgn) {
+          st.assignments = [];
+        }
+      }
+      if (newAsgn && newAsgn.id) {
+        st.mode = "special";
+        st.visitationModeUpdatedAt = Math.max(st.visitationModeUpdatedAt, incTs);
+      }
+
+      if (st.mode === "general" && !newAsgn) {
+        st.assignments = [];
+      } else {
+        const delSet = new Set(st.deletedAssignmentIds || []);
+        if (Array.isArray(b?.deletedAssignmentIds)) {
+          b.deletedAssignmentIds.forEach((did) => did && delSet.add(String(did)));
+        }
+        st.deletedAssignmentIds = Array.from(delSet);
+
+        if (Array.isArray(b?.assignments)) {
+          if (b.assignments.length === 0 && !newAsgn) {
+            st.assignments = [];
+          } else {
+            const byId = new Map();
+            b.assignments.forEach((a) => {
+              if (a && a.id && !delSet.has(a.id)) byId.set(a.id, a);
+            });
+            if (Array.isArray(st.assignments) && b?.replaceAll !== true) {
+              st.assignments.forEach((oldA) => {
+                if (oldA && oldA.id && !delSet.has(oldA.id) && !byId.has(oldA.id)) {
+                  // Only keep server-only assignment if incoming wasn't explicitly deleting it
+                  if (!Array.isArray(b?.assignments) || newAsgn) {
+                    byId.set(oldA.id, oldA);
+                  }
+                }
+              });
+            }
+            st.assignments = Array.from(byId.values());
+          }
+        }
+        if (newAsgn && newAsgn.id) {
+          st.deletedAssignmentIds = (st.deletedAssignmentIds || []).filter((id) => id !== newAsgn.id);
+          const idx = st.assignments.findIndex((a) => a && a.id === newAsgn.id);
+          if (idx >= 0) st.assignments[idx] = { ...st.assignments[idx], ...newAsgn };
+          else st.assignments.unshift(newAsgn);
+        }
+      }
+
+      st.assignmentsUpdatedAt = Math.max(st.assignmentsUpdatedAt, incTs);
+      const saved = await saveSpecialVisitationState(st, nowTs);
+      const roomNs = env.REALTIME_ROOM || env.REALTIME;
+      if (roomNs) {
+        try {
+          const stub = roomNs.get(roomNs.idFromName("main"));
+          stub.rpcBroadcast({
+            type: "visitation_mode_live_sync",
+            mode: saved.visitationMode,
+            updatedAt: saved.visitationModeUpdatedAt,
+            at: nowTs
+          });
+          stub.rpcBroadcast({
+            type: "assignments_live_sync",
+            assignments: saved.assignments,
+            specialVisitedMembers: saved.specialVisitedMembers,
+            mode: saved.visitationMode,
+            updatedAt: saved.assignmentsUpdatedAt,
+            modeUpdatedAt: saved.visitationModeUpdatedAt,
+            at: nowTs
+          });
+        } catch {}
+      }
+
+      return new Response(
+        JSON.stringify({
+          success: true,
+          count: saved.assignments.length,
+          assignments: saved.assignments,
+          specialVisitedMembers: saved.specialVisitedMembers,
+          mode: saved.visitationMode,
+          updatedAt: saved.assignmentsUpdatedAt,
+          version: edgeStateVersion
+        }),
+        { headers: cors }
+      );
+    });
+  }
+
+  if (path.startsWith("/api/assignments/") && path.endsWith("/toggle-completed") && method === "POST") {
+    return await enqueueWrite(async () => {
+      const id = decodeURIComponent(path.replace("/api/assignments/", "").replace("/toggle-completed", ""));
+      const b = await request.json().catch(() => ({}));
+      const memberId = String(b?.memberId || "").trim();
+      if (!memberId) {
+        return new Response(JSON.stringify({ success: false, error: "memberId مطلوب" }), { status: 400, headers: cors });
+      }
+      const nowTs = Date.now();
+      const nowIso = new Date(nowTs).toISOString();
+      const st = await loadSpecialVisitationState();
+      const targetIdx = st.assignments.findIndex((a) => a && a.id === id);
+      if (targetIdx < 0) {
+        return new Response(JSON.stringify({ success: false, error: "Assignment not found" }), { status: 404, headers: cors });
+      }
+      const target = { ...st.assignments[targetIdx] };
+      const actorServant = String(b?.servantName || target.servantName || "خادم");
+      const comp = new Set(Array.isArray(target.completedMemberIds) ? target.completedMemberIds : []);
+      const details = { ...(target.completedDetails || {}) };
+      const specVisited = { ...(st.specialVisitedMembers || {}) };
+      let isCompleted = false;
+      if (comp.has(memberId)) {
+        comp.delete(memberId);
+        delete details[memberId];
+        delete specVisited[memberId];
+      } else {
+        comp.add(memberId);
+        details[memberId] = { visitedBy: actorServant, visitedAt: nowIso };
+        specVisited[memberId] = { memberId, visitedBy: actorServant, visitedAt: nowIso, assignmentId: id };
+        isCompleted = true;
+      }
+      target.completedMemberIds = Array.from(comp);
+      target.completedDetails = details;
+      st.assignments[targetIdx] = target;
+      st.specialVisitedMembers = specVisited;
+      st.assignmentsUpdatedAt = nowTs;
+      const saved = await saveSpecialVisitationState(st, nowTs);
+      const roomNs = env.REALTIME_ROOM || env.REALTIME;
+      if (roomNs) {
+        try {
+          roomNs.get(roomNs.idFromName("main")).rpcBroadcast({
+            type: "assignments_live_sync",
+            assignments: saved.assignments,
+            specialVisitedMembers: saved.specialVisitedMembers,
+            mode: saved.visitationMode,
+            updatedAt: saved.assignmentsUpdatedAt,
+            modeUpdatedAt: saved.visitationModeUpdatedAt,
+            at: nowTs
+          });
+        } catch {}
+      }
+      return new Response(
+        JSON.stringify({ success: true, isCompleted, assignment: target, assignments: saved.assignments, version: edgeStateVersion }),
+        { headers: cors }
+      );
+    });
+  }
+
+  if (path.startsWith("/api/assignments/") && method === "DELETE") {
+    return await enqueueWrite(async () => {
+      const id = decodeURIComponent(path.replace("/api/assignments/", "").split("/")[0]);
+      const nowTs = Date.now();
+      const st = await loadSpecialVisitationState();
+      st.deletedAssignmentIds = Array.from(new Set([...(st.deletedAssignmentIds || []), id]));
+      st.assignments = (st.assignments || []).filter((a) => a && a.id !== id);
+      st.assignmentsUpdatedAt = nowTs;
+      const saved = await saveSpecialVisitationState(st, nowTs);
+      const roomNs = env.REALTIME_ROOM || env.REALTIME;
+      if (roomNs) {
+        try {
+          roomNs.get(roomNs.idFromName("main")).rpcBroadcast({
+            type: "assignments_live_sync",
+            assignments: saved.assignments,
+            specialVisitedMembers: saved.specialVisitedMembers,
+            mode: saved.visitationMode,
+            updatedAt: saved.assignmentsUpdatedAt,
+            modeUpdatedAt: saved.visitationModeUpdatedAt,
+            at: nowTs
+          });
+        } catch {}
+      }
+      return new Response(
+        JSON.stringify({ success: true, assignments: saved.assignments, version: edgeStateVersion }),
+        { headers: cors }
+      );
+    });
+  }
+
+  if (path === "/api/visitation/toggle-special" && method === "POST") {
+    return await enqueueWrite(async () => {
+      const b = await request.json().catch(() => ({}));
+      const memberId = String(b?.memberId || "").trim();
+      if (!memberId) {
+        return new Response(JSON.stringify({ success: false, error: "memberId مطلوب" }), { status: 400, headers: cors });
+      }
+      const nowTs = Date.now();
+      const nowIso = new Date(nowTs).toISOString();
+      const actorServant = String(b?.servantName || "خادم");
+      const st = await loadSpecialVisitationState();
+      const specVisited = { ...(st.specialVisitedMembers || {}) };
+      const curState = Boolean(specVisited[memberId]) || st.assignments.some((a) => Array.isArray(a.completedMemberIds) && a.completedMemberIds.includes(memberId));
+      const nextState = typeof b?.isVisited === "boolean" ? b.isVisited : !curState;
+      if (nextState) {
+        specVisited[memberId] = { memberId, visitedBy: actorServant, visitedAt: nowIso };
+      } else {
+        delete specVisited[memberId];
+      }
+      st.assignments = st.assignments.map((a) => {
+        const comp = new Set(Array.isArray(a.completedMemberIds) ? a.completedMemberIds : []);
+        const details = { ...(a.completedDetails || {}) };
+        if (nextState && Array.isArray(a.assignedMemberIds) && a.assignedMemberIds.includes(memberId)) {
+          comp.add(memberId);
+          details[memberId] = { visitedBy: actorServant, visitedAt: nowIso };
+        } else if (!nextState && comp.has(memberId)) {
+          comp.delete(memberId);
+          delete details[memberId];
+        }
+        return { ...a, completedMemberIds: Array.from(comp), completedDetails: details };
+      });
+      st.specialVisitedMembers = specVisited;
+      st.assignmentsUpdatedAt = nowTs;
+      const saved = await saveSpecialVisitationState(st, nowTs);
+      const roomNs = env.REALTIME_ROOM || env.REALTIME;
+      if (roomNs) {
+        try {
+          roomNs.get(roomNs.idFromName("main")).rpcBroadcast({
+            type: "assignments_live_sync",
+            assignments: saved.assignments,
+            specialVisitedMembers: saved.specialVisitedMembers,
+            mode: saved.visitationMode,
+            updatedAt: saved.assignmentsUpdatedAt,
+            modeUpdatedAt: saved.visitationModeUpdatedAt,
+            at: nowTs
+          });
+        } catch {}
+      }
+      return new Response(
+        JSON.stringify({ success: true, isVisited: nextState, specialVisitedMembers: saved.specialVisitedMembers, assignments: saved.assignments, version: edgeStateVersion }),
+        { headers: cors }
+      );
+    });
+  }
+
+  if (path === "/api/visitation-notes" && method === "POST") {
+    return await enqueueWrite(async () => {
+      const b = await request.json().catch(() => ({}));
+      const nowTs = Date.now();
+      const sysRaw = await getRawSliceFromD1(env, "system_bundle", "{}");
+      let sys = {};
+      try { sys = JSON.parse(sysRaw) || {}; } catch {}
+      const delSet = new Set(Array.isArray(sys.deletedVisitationNoteIds) ? sys.deletedVisitationNoteIds : []);
+      const existingNotes = Array.isArray(sys.visitationNotes) ? sys.visitationNotes : [];
+      const incomingNotes = Array.isArray(b?.notes) ? b.notes : [];
+      const mergedMap = new Map();
+      existingNotes.forEach((n) => { if (n && n.id && !delSet.has(n.id)) mergedMap.set(n.id, n); });
+      incomingNotes.forEach((n) => { if (n && n.id && !delSet.has(n.id)) mergedMap.set(n.id, n); });
+      if (b?.newNote && b.newNote.id) {
+        delSet.delete(b.newNote.id);
+        mergedMap.set(b.newNote.id, b.newNote);
+      }
+      sys.visitationNotes = Array.from(mergedMap.values());
+      sys.deletedVisitationNoteIds = Array.from(delSet);
+      await saveRawSliceToD1(env, "system_bundle", JSON.stringify(sys), nowTs);
+      const roomNs = env.REALTIME_ROOM || env.REALTIME;
+      if (roomNs) {
+        try {
+          roomNs.get(roomNs.idFromName("main")).rpcBroadcast({
+            type: "visitation_notes_sync",
+            visitationNotes: sys.visitationNotes,
+            deletedVisitationNoteIds: sys.deletedVisitationNoteIds,
+            at: nowTs
+          });
+        } catch {}
+      }
+      return new Response(JSON.stringify({ success: true, visitationNotes: sys.visitationNotes, version: edgeStateVersion }), { headers: cors });
+    });
+  }
+
+  if (path.startsWith("/api/visitation-notes/") && method === "DELETE") {
+    return await enqueueWrite(async () => {
+      const noteId = decodeURIComponent(path.replace("/api/visitation-notes/", "").split("/")[0]);
+      const nowTs = Date.now();
+      const sysRaw = await getRawSliceFromD1(env, "system_bundle", "{}");
+      let sys = {};
+      try { sys = JSON.parse(sysRaw) || {}; } catch {}
+      const delSet = new Set(Array.isArray(sys.deletedVisitationNoteIds) ? sys.deletedVisitationNoteIds : []);
+      delSet.add(noteId);
+      sys.deletedVisitationNoteIds = Array.from(delSet);
+      sys.visitationNotes = (Array.isArray(sys.visitationNotes) ? sys.visitationNotes : []).filter((n) => n && n.id !== noteId);
+      await saveRawSliceToD1(env, "system_bundle", JSON.stringify(sys), nowTs);
+      const roomNs = env.REALTIME_ROOM || env.REALTIME;
+      if (roomNs) {
+        try {
+          roomNs.get(roomNs.idFromName("main")).rpcBroadcast({
+            type: "visitation_notes_sync",
+            visitationNotes: sys.visitationNotes,
+            deletedVisitationNoteIds: sys.deletedVisitationNoteIds,
+            at: nowTs
+          });
+        } catch {}
+      }
+      return new Response(JSON.stringify({ success: true, visitationNotes: sys.visitationNotes, version: edgeStateVersion }), { headers: cors });
+    });
+  }
+
+  // ============================================================================
+  // SPECIAL LINK CAPABILITY ENDPOINTS (/api/special-link/:token)
+  // ============================================================================
+  function formatWorkerServantDisplayName(fullName, role) {
+    const raw = String(fullName || "").trim();
+    if (!raw) return "خادم";
+    const parts = raw.split(/\s+/).filter(Boolean);
+    const twoNames = parts.slice(0, 2).join(" ") || raw;
+    if (role === "priest") {
+      return `أبونا ${twoNames.replace(/^أبونا\s*/, "")}`;
+    }
+    return `أ. ${twoNames.replace(/^(أ\.|أستاذ|أ\/)\s*/, "")}`;
+  }
+
+  async function resolveWorkerMemberPhoto(member) {
+    if (!member) return "";
+    const rawUrl = typeof member.photoUrl === "string" ? member.photoUrl.trim() : "";
+    if (rawUrl && rawUrl.includes("data:image/")) {
+      return rawUrl.startsWith("data:image/") ? rawUrl : rawUrl.slice(rawUrl.indexOf("data:image/"));
+    }
+    if (rawUrl && !rawUrl.startsWith("__D1_PHOTO_REF__:") && !rawUrl.startsWith("blob:")) {
+      return rawUrl;
+    }
+    const baseId = getBaseMemberId(member.id || "");
+    const bareId = baseId.replace(/^reg_member_/, "");
+    const candidateIds = Array.from(new Set([member.id, baseId, bareId, bareId ? `reg_member_${bareId}` : ""].filter(Boolean)));
+    for (const cid of candidateIds) {
+      const k = `D1_PHOTO:${cid}`;
+      if (mediaMemCache.has(k)) return mediaMemCache.get(k) || "";
+    }
+    const kvMedia = env.MEMBERS_KV || env.KV || null;
+    if (kvMedia && typeof kvMedia.get === "function") {
+      try {
+        for (const cid of candidateIds) {
+          const kvVal = await kvMedia.get(`D1_PHOTO:${cid}`);
+          if (kvVal && kvVal.length > 0) return kvVal;
+        }
+      } catch {}
+    }
+    if (env.DB) {
+      try {
+        for (const cid of candidateIds) {
+          const row = await env.DB.prepare("SELECT description FROM events WHERE title = ? ORDER BY created_at DESC LIMIT 1")
+            .bind(`D1_PHOTO:${cid}`)
+            .first();
+          if (row && typeof row.description === "string" && row.description.length > 0) return row.description;
+        }
+      } catch {}
+    }
+    return member.id === "reg_owner_main" ? "/owner_portrait.jpg" : "";
+  }
+
+  async function resolveSpecialLinkAssignment(rawToken, bypassCache = false) {
+    const cleanToken = String(rawToken || "").trim();
+    if (!cleanToken || cleanToken.length < 8) {
+      return { ok: false, status: 404, code: "INVALID_TOKEN", error: "رابط التكليف غير صالح أو منتهي الصلاحية." };
+    }
+    const st = await loadSpecialVisitationState();
+    if (st.mode !== "special") {
+      return { ok: false, status: 404, code: "MODE_GENERAL", error: "تم إيقاف نظام الافتقاد الخاص أو إلغاء التكليفات الحالية." };
+    }
+    const targetIdx = (st.assignments || []).findIndex(
+      (a) => a && typeof a.accessToken === "string" && a.accessToken.trim() === cleanToken
+    );
+    if (targetIdx < 0) {
+      return { ok: false, status: 404, code: "ASSIGNMENT_NOT_FOUND", error: "تم إلغاء هذا التكليف أو تغييره برابط جديد ولم يعد الرابط صالحاً." };
+    }
+    const assignment = st.assignments[targetIdx];
+    const masterList = await buildMasterRegistrantsUnion(env, [], false, bypassCache);
+
+    const asgnServBase = assignment.servantId ? getBaseMemberId(assignment.servantId) : "";
+    const asgnServBare = asgnServBase.replace(/^reg_member_/, "");
+    const servantRecord = masterList.find((m) => {
+      if (!m) return false;
+      const mBase = getBaseMemberId(m.id || "");
+      const mBare = mBase.replace(/^reg_member_/, "");
+      if (assignment.servantId && (m.id === assignment.servantId || (asgnServBase && mBase === asgnServBase) || (asgnServBare && mBare === asgnServBare))) {
+        return true;
+      }
+      return Boolean(assignment.servantName && m.fullName && m.fullName.trim() === assignment.servantName.trim());
+    });
+
+    if (servantRecord && (servantRecord.status === "cancelled" || servantRecord.status === "blocked" || servantRecord.role === "member")) {
+      return { ok: false, status: 403, code: "SERVANT_INACTIVE", error: "تم إيقاف صلاحية الخادم أو إلغاء التكليف." };
+    }
+
+    const servantRole = (servantRecord && servantRecord.role) || "servant";
+    const servantGender = (servantRecord && servantRecord.gender) || "male";
+    const servantFullName = (servantRecord && servantRecord.fullName) || assignment.servantName || "خادم";
+    const servantDisplayName = formatWorkerServantDisplayName(servantFullName, servantRole);
+
+    const assignedSet = new Set();
+    (assignment.assignedMemberIds || []).forEach((aid) => {
+      const b = getBaseMemberId(aid);
+      const bare = b.replace(/^reg_member_/, "");
+      assignedSet.add(aid);
+      if (b) assignedSet.add(b);
+      if (bare) assignedSet.add(bare);
+    });
+
+    const nonMemberRoles = new Set(["servant", "service_secretary", "meeting_secretary", "community_manager", "community_owner", "priest"]);
+    const assignedRaw = masterList.filter((m) => {
+      if (!m || m.status === "cancelled" || m.status === "blocked") return false;
+      if (m.role && nonMemberRoles.has(m.role)) return false;
+      const b = getBaseMemberId(m.id || "");
+      const bare = b.replace(/^reg_member_/, "");
+      const orig = m.originalId ? getBaseMemberId(String(m.originalId)) : "";
+      return assignedSet.has(m.id) || assignedSet.has(b) || assignedSet.has(bare) || (orig && assignedSet.has(orig));
+    });
+
+    const assignedMembers = await Promise.all(
+      assignedRaw.map(async (m) => ({
+        id: m.id,
+        uniqueCode: m.uniqueCode || "",
+        fullName: m.fullName || "",
+        gender: m.gender || "male",
+        phone: m.phone || "",
+        whatsapp: m.whatsapp || m.phone || "",
+        address: m.address || "",
+        photoUrl: await resolveWorkerMemberPhoto(m)
+      }))
+    );
+
+    const isResponsibleLeader =
+      servantRole === "priest" ||
+      servantRole === "meeting_secretary" ||
+      servantRole === "community_manager" ||
+      servantRole === "community_owner" ||
+      servantRole === "service_secretary";
+
+    const delNotes = new Set(Array.isArray(st.sys?.deletedVisitationNoteIds) ? st.sys.deletedVisitationNoteIds : []);
+    const allNotes = (Array.isArray(st.sys?.visitationNotes) ? st.sys.visitationNotes : []).filter(
+      (n) => n && n.id && !delNotes.has(n.id)
+    );
+    const assignedMemberIdLookup = new Set(assignedMembers.map((m) => m.id));
+    const notesCountsByMember = {};
+    const notesByMemberForLeader = {};
+    allNotes.forEach((n) => {
+      if (!assignedMemberIdLookup.has(n.memberId)) return;
+      notesCountsByMember[n.memberId] = (notesCountsByMember[n.memberId] || 0) + 1;
+      if (isResponsibleLeader) {
+        if (!notesByMemberForLeader[n.memberId]) notesByMemberForLeader[n.memberId] = [];
+        notesByMemberForLeader[n.memberId].push(n);
+      }
+    });
+
+    return {
+      ok: true,
+      st,
+      targetIdx,
+      assignment,
+      servant: {
+        id: (servantRecord && servantRecord.id) || assignment.servantId,
+        fullName: servantFullName,
+        displayName: servantDisplayName,
+        role: servantRole,
+        gender: servantGender,
+        isResponsibleLeader
+      },
+      members: assignedMembers,
+      notesCountsByMember,
+      notesByMemberForLeader
+    };
+  }
+
+  if (path.startsWith("/api/special-link/") && !path.slice("/api/special-link/".length).includes("/") && method === "GET") {
+    const token = decodeURIComponent(path.replace("/api/special-link/", ""));
+    const resolved = await resolveSpecialLinkAssignment(token, true);
+    if (!resolved.ok) {
+      return new Response(
+        JSON.stringify({ success: false, revoked: true, code: resolved.code, error: resolved.error }),
+        { status: resolved.status || 404, headers: { ...cors, "Cache-Control": "no-store" } }
+      );
+    }
+    return new Response(
+      JSON.stringify({
+        success: true,
+        assignment: resolved.assignment,
+        servant: resolved.servant,
+        members: resolved.members,
+        notesCountsByMember: resolved.notesCountsByMember,
+        notesByMemberForLeader: resolved.notesByMemberForLeader,
+        version: currentVersion
+      }),
+      { headers: { ...cors, "Cache-Control": "no-store" } }
+    );
+  }
+
+  if (path.startsWith("/api/special-link/") && path.endsWith("/toggle-completed") && method === "POST") {
+    return await enqueueWrite(async () => {
+      const token = decodeURIComponent(path.replace("/api/special-link/", "").replace("/toggle-completed", ""));
+      const b = await request.json().catch(() => ({}));
+      const memberId = String(b?.memberId || "").trim();
+      if (!memberId) {
+        return new Response(JSON.stringify({ success: false, error: "memberId مطلوب" }), { status: 400, headers: cors });
+      }
+      const resolved = await resolveSpecialLinkAssignment(token, false);
+      if (!resolved.ok) {
+        return new Response(
+          JSON.stringify({ success: false, revoked: true, code: resolved.code, error: resolved.error }),
+          { status: resolved.status || 404, headers: cors }
+        );
+      }
+      const targetMember = resolved.members.find((m) => m.id === memberId);
+      if (!targetMember) {
+        return new Response(JSON.stringify({ success: false, error: "هذا المخدوم غير مدرج في تكليفك الحالي" }), { status: 403, headers: cors });
+      }
+      const nowTs = Date.now();
+      const nowIso = new Date(nowTs).toISOString();
+      const st = resolved.st;
+      const target = { ...st.assignments[resolved.targetIdx] };
+      const actorServant = resolved.servant.displayName || resolved.servant.fullName || target.servantName || "خادم";
+      const comp = new Set(Array.isArray(target.completedMemberIds) ? target.completedMemberIds : []);
+      const details = { ...(target.completedDetails || {}) };
+      const specVisited = { ...(st.specialVisitedMembers || {}) };
+      let isCompleted = false;
+      if (comp.has(memberId)) {
+        comp.delete(memberId);
+        delete details[memberId];
+        delete specVisited[memberId];
+      } else {
+        comp.add(memberId);
+        details[memberId] = { visitedBy: actorServant, visitedAt: nowIso };
+        specVisited[memberId] = { memberId, visitedBy: actorServant, visitedAt: nowIso, assignmentId: target.id };
+        isCompleted = true;
+      }
+      target.completedMemberIds = Array.from(comp);
+      target.completedDetails = details;
+      st.assignments[resolved.targetIdx] = target;
+      st.specialVisitedMembers = specVisited;
+      st.assignmentsUpdatedAt = nowTs;
+      const saved = await saveSpecialVisitationState(st, nowTs);
+      const roomNs = env.REALTIME_ROOM || env.REALTIME;
+      if (roomNs) {
+        try {
+          roomNs.get(roomNs.idFromName("main")).rpcBroadcast({
+            type: "assignments_live_sync",
+            assignments: saved.assignments,
+            specialVisitedMembers: saved.specialVisitedMembers,
+            mode: saved.visitationMode,
+            updatedAt: saved.assignmentsUpdatedAt,
+            modeUpdatedAt: saved.visitationModeUpdatedAt,
+            at: nowTs
+          });
+        } catch {}
+      }
+      return new Response(
+        JSON.stringify({ success: true, isCompleted, assignment: target, version: edgeStateVersion }),
+        { headers: cors }
+      );
+    });
+  }
+
+  if (path.startsWith("/api/special-link/") && path.endsWith("/notes") && method === "POST") {
+    return await enqueueWrite(async () => {
+      const token = decodeURIComponent(path.replace("/api/special-link/", "").replace("/notes", ""));
+      const b = await request.json().catch(() => ({}));
+      const memberId = String(b?.memberId || "").trim();
+      const noteText = String(b?.notes || "").trim().slice(0, 2000);
+      if (!memberId || !noteText) {
+        return new Response(JSON.stringify({ success: false, error: "memberId والملاحظة مطلوبان" }), { status: 400, headers: cors });
+      }
+      const resolved = await resolveSpecialLinkAssignment(token, false);
+      if (!resolved.ok) {
+        return new Response(
+          JSON.stringify({ success: false, revoked: true, code: resolved.code, error: resolved.error }),
+          { status: resolved.status || 404, headers: cors }
+        );
+      }
+      const targetMember = resolved.members.find((m) => m.id === memberId);
+      if (!targetMember) {
+        return new Response(JSON.stringify({ success: false, error: "هذا المخدوم غير مدرج في تكليفك الحالي" }), { status: 403, headers: cors });
+      }
+      const nowTs = Date.now();
+      const nowIso = new Date(nowTs).toISOString();
+      const sys = { ...(resolved.st.sys && typeof resolved.st.sys === "object" ? resolved.st.sys : {}) };
+      const delSet = new Set(Array.isArray(sys.deletedVisitationNoteIds) ? sys.deletedVisitationNoteIds : []);
+      const existingNotes = (Array.isArray(sys.visitationNotes) ? sys.visitationNotes : []).filter((n) => n && n.id && !delSet.has(n.id));
+      const newNote = {
+        id: `vnote_${nowTs}_${Math.random().toString(36).substring(2, 7)}`,
+        memberId: targetMember.id,
+        memberName: targetMember.fullName,
+        authorName: resolved.servant.displayName || resolved.servant.fullName,
+        authorRole: resolved.servant.role || "servant",
+        notes: noteText,
+        createdAt: nowIso
+      };
+      existingNotes.unshift(newNote);
+      sys.visitationNotes = existingNotes;
+      sys.deletedVisitationNoteIds = Array.from(delSet);
+      await saveRawSliceToD1(env, "system_bundle", JSON.stringify(sys), nowTs);
+      const roomNs = env.REALTIME_ROOM || env.REALTIME;
+      if (roomNs) {
+        try {
+          roomNs.get(roomNs.idFromName("main")).rpcBroadcast({
+            type: "visitation_notes_sync",
+            targetMemberId: targetMember.id,
+            visitationNotes: sys.visitationNotes,
+            deletedVisitationNoteIds: sys.deletedVisitationNoteIds,
+            at: nowTs
+          });
+        } catch {}
+      }
+      const memberNotesCount = sys.visitationNotes.filter((n) => n && n.memberId === targetMember.id).length;
+      return new Response(
+        JSON.stringify({
+          success: true,
+          note: newNote,
+          notesCount: memberNotesCount,
+          leaderNotes: resolved.servant.isResponsibleLeader
+            ? sys.visitationNotes.filter((n) => n && n.memberId === targetMember.id)
+            : undefined,
+          version: edgeStateVersion
+        }),
+        { headers: cors }
+      );
+    });
   }
 
   if (path === "/api/stats" && method === "GET") {

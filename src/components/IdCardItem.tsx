@@ -564,7 +564,7 @@ export const IdCardItem: React.FC<IdCardItemProps> = ({
           {/* Green Promotional Challenge Banner from the video */}
           <div className="my-2 text-center space-y-1">
             <div className="inline-block bg-emerald-50 text-emerald-800 font-extrabold text-xs sm:text-sm px-3.5 py-1 rounded-full border border-emerald-200 shadow-2xs">
-              🎁 احضر {monthFridays.length} جمعات بدون غياب و ليك هدية
+              🎁 احضر {monthlyAttendance.totalFridaysCount || monthFridays.length} جمعات بدون غياب و ليك هدية
             </div>
 
             {/* Stamp Feedback Toast Notification */}
@@ -599,6 +599,7 @@ export const IdCardItem: React.FC<IdCardItemProps> = ({
             {monthFridays.map((friday) => {
               const status = monthlyAttendance.fridayStatusMap[friday.fridayIndex];
               const isStamped = status?.isAttended;
+              const isHoliday = Boolean(status?.isHoliday);
               const dateText = friday.formattedDate; // e.g. "02/10"
 
               return (
@@ -612,10 +613,14 @@ export const IdCardItem: React.FC<IdCardItemProps> = ({
                     } ${
                       isStamped 
                         ? 'border-2 border-blue-600 bg-blue-50/40 shadow-inner' 
+                        : isHoliday
+                        ? 'border-2 border-amber-400 bg-amber-50 text-amber-800 shadow-2xs'
                         : 'border-2 border-dashed border-blue-300/80 bg-white shadow-2xs hover:border-blue-500'
                     }`}
                     title={
-                      isOwnerViewer 
+                      isHoliday
+                        ? `يوم إجازة (${dateText}): ${status?.holidayReason || 'إجازة رسمية للاجتماع'}`
+                        : isOwnerViewer 
                         ? (isStamped ? `انقر هنا لإلغاء ختم تاريخ (${dateText}) ✕` : `انقر لتسجيل ختم تاريخ (${dateText}) ✓`) 
                         : (isStamped ? `تم الحضور بتاريخ: (${dateText})` : `تاريخ الجمعة: (${dateText})`)
                     }
@@ -623,6 +628,13 @@ export const IdCardItem: React.FC<IdCardItemProps> = ({
                     {isStamped ? (
                       /* Stamped with Meeting Logo matching Registration Page */
                       <MeetingLogoStamp size={50} dateText={dateText} className="w-full h-full p-0.5" />
+                    ) : isHoliday ? (
+                      <div className="text-center flex flex-col items-center justify-center leading-tight">
+                        <span className="text-[9px] font-black text-amber-800">🏖️ إجازة</span>
+                        <span className="text-[9px] font-bold text-amber-700 font-mono">
+                          ({dateText})
+                        </span>
+                      </div>
                     ) : (
                       /* Empty circle spot awaiting attendance */
                       <div className="text-center text-slate-300 flex flex-col items-center justify-center">

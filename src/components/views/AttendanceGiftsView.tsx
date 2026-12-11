@@ -109,8 +109,8 @@ export const AttendanceGiftsView: React.FC<AttendanceGiftsViewProps> = ({
   }, [membersMonthlyData]);
 
   const nearlyQualifiedMembers = useMemo(() => {
-    return membersMonthlyData.filter(m => !m.isCompletedAllFridays && m.attendedFridaysCount === monthFridays.length - 1 && monthFridays.length > 1);
-  }, [membersMonthlyData, monthFridays]);
+    return membersMonthlyData.filter(m => !m.isCompletedAllFridays && m.totalFridaysCount > 1 && m.attendedFridaysCount === m.totalFridaysCount - 1);
+  }, [membersMonthlyData]);
 
   const displayedMembers = useMemo(() => {
     const q = searchQuery.toLowerCase().trim();
@@ -574,6 +574,7 @@ export const AttendanceGiftsView: React.FC<AttendanceGiftsViewProps> = ({
                       {monthFridays.map((friday) => {
                         const status = item.fridayStatusMap[friday.fridayIndex];
                         const isAttended = status?.isAttended;
+                        const isHoliday = Boolean(status?.isHoliday);
                         const dateText = friday.formattedDate; // e.g. "02/10"
 
                         return (
@@ -586,10 +587,14 @@ export const AttendanceGiftsView: React.FC<AttendanceGiftsViewProps> = ({
                             } ${
                               isAttended
                                 ? 'bg-blue-50/70 border-blue-500 shadow-2xs font-extrabold'
+                                : isHoliday
+                                ? 'bg-amber-50 border-amber-400 text-amber-800 shadow-2xs'
                                 : 'bg-white border-dashed border-slate-300 text-slate-400 hover:border-blue-400 hover:text-blue-600'
                             }`}
                             title={
-                              isOwner
+                              isHoliday
+                                ? `يوم إجازة (${dateText}): ${status?.holidayReason || 'إجازة رسمية للاجتماع'}`
+                                : isOwner
                                 ? (isAttended ? `انقر هنا لإلغاء ختم تاريخ (${dateText}) ✕` : `انقر لتسجيل ختم تاريخ (${dateText}) ✓`)
                                 : (isAttended ? `تم حضور جمعة (${dateText})` : `جمعة (${dateText})`)
                             }
@@ -598,6 +603,10 @@ export const AttendanceGiftsView: React.FC<AttendanceGiftsViewProps> = ({
                               <div className="w-8 h-8 flex items-center justify-center">
                                 <MeetingLogoStamp size={30} dateText={dateText} className="w-full h-full" />
                               </div>
+                            ) : isHoliday ? (
+                              <span className="text-[10px] font-black text-amber-800 h-8 flex items-center justify-center">
+                                🏖️ إجازة
+                              </span>
                             ) : (
                               <span className="text-[11px] font-black text-slate-300 group-hover/stamp:text-blue-600 h-8 flex items-center justify-center">
                                 {isOwner ? '+ ختم' : '—'}

@@ -69,6 +69,7 @@ interface MakhdomeenMemberCardProps {
   isSelected: boolean;
   canManageRoles: boolean;
   isNewMembersFilter: boolean;
+  isRecentlyUpdatedFilter: boolean;
   canViewContacts: boolean;
   isOfficial: boolean;
   isSelfByViewerId: boolean;
@@ -96,6 +97,7 @@ const MakhdomeenMemberCard = React.memo<MakhdomeenMemberCardProps>(({
   isSelected,
   canManageRoles,
   isNewMembersFilter,
+  isRecentlyUpdatedFilter,
   canViewContacts,
   isOfficial,
   isSelfByViewerId,
@@ -155,11 +157,16 @@ const MakhdomeenMemberCard = React.memo<MakhdomeenMemberCardProps>(({
   }
 
   const resolvedMemberGender = getMemberGender(member);
-  const isRecentlyRegistered = Boolean(
-    member.registeredAt &&
-      (isNewMembersFilter ||
-        Date.now() - new Date(member.registeredAt).getTime() <= 7 * 24 * 60 * 60 * 1000)
-  );
+  const formattedRegisteredDate = (() => {
+    if (!member.registeredAt) return '';
+    const d = new Date(member.registeredAt);
+    return Number.isNaN(d.getTime()) ? '—' : d.toLocaleDateString('ar-EG');
+  })();
+  const formattedLastUpdatedDate = (() => {
+    if (!member.lastUpdatedAt) return '';
+    const d = new Date(member.lastUpdatedAt);
+    return Number.isNaN(d.getTime()) ? '—' : d.toLocaleDateString('ar-EG');
+  })();
 
   return (
     <div
@@ -203,24 +210,24 @@ const MakhdomeenMemberCard = React.memo<MakhdomeenMemberCardProps>(({
           </div>
         )}
 
-        {isRecentlyRegistered && member.registeredAt && (
-          <div className="mb-2.5 px-2.5 py-1 rounded-xl bg-emerald-50 border border-emerald-200/90 text-[11px] font-bold text-emerald-900 flex items-center justify-between">
+        {isNewMembersFilter && member.registeredAt && (
+          <div className="mb-2.5 px-2.5 py-1 rounded-xl bg-emerald-50 border border-emerald-200/90 text-[11px] font-bold text-emerald-900 flex items-center justify-between gap-2">
             <span className="flex items-center gap-1">
-              <span>✨ عضو جديد • تاريخ التسجيل:</span>
+              <span>✨ عضو جديد • تاريخ الانضمام:</span>
             </span>
-            <span className="text-[10px] text-emerald-700 font-mono">
-              {new Date(member.registeredAt).toLocaleDateString('ar-EG')}
+            <span className="text-[10px] text-emerald-700 font-mono shrink-0">
+              {formattedRegisteredDate}
             </span>
           </div>
         )}
 
-        {member.lastUpdatedAt && (
-          <div className="mb-2.5 px-2.5 py-1 rounded-xl bg-amber-50 border border-amber-200/80 text-[11px] font-bold text-amber-900 flex items-center justify-between">
-            <span className="flex items-center gap-1">
+        {isRecentlyUpdatedFilter && member.lastUpdatedAt && (
+          <div className="mb-2.5 px-2.5 py-1 rounded-xl bg-amber-50 border border-amber-200/80 text-[11px] font-bold text-amber-900 flex items-center justify-between gap-2">
+            <span className="flex items-center gap-1 truncate">
               <span>🔄 تم تحديث: {(member.updatedFields || []).join('، ') || 'البيانات'}</span>
             </span>
-            <span className="text-[10px] text-amber-700 font-mono">
-              {new Date(member.lastUpdatedAt).toLocaleDateString('ar-EG')}
+            <span className="text-[10px] text-amber-700 font-mono shrink-0">
+              {formattedLastUpdatedDate}
             </span>
           </div>
         )}
@@ -1094,7 +1101,9 @@ export const MakhdomeenView: React.FC<MakhdomeenViewProps> = ({
 
   const genderScopedRegistrants = displayedMembers;
 
-  const recentlyUpdatedMembers = displayedMembers.filter(r => Boolean(r.lastUpdatedAt));
+  const recentlyUpdatedMembers = displayedMembers.filter(
+    r => Boolean(r.lastUpdatedAt && !Number.isNaN(new Date(r.lastUpdatedAt).getTime()))
+  );
 
   const canActorEditMember = (targetMember: Registrant): boolean => {
     const actor = currentViewerMember || { id: currentUserId, role: currentUserRole };
@@ -1125,7 +1134,7 @@ export const MakhdomeenView: React.FC<MakhdomeenViewProps> = ({
       if (!matchesSearch) return false;
 
       if (roleFilter === 'recently_updated') {
-        if (!r.lastUpdatedAt) return false;
+        if (!r.lastUpdatedAt || Number.isNaN(new Date(r.lastUpdatedAt).getTime())) return false;
       } else if (roleFilter === 'new_members') {
         if (r.role === 'community_owner') return false;
       } else if (roleFilter !== 'all' && (r.role || 'member') !== roleFilter) {
@@ -1138,9 +1147,20 @@ export const MakhdomeenView: React.FC<MakhdomeenViewProps> = ({
     });
 
     return [...list].sort((a, b) => {
+      if (roleFilter === 'recently_updated') {
+        const rawUpdA = a.lastUpdatedAt ? new Date(a.lastUpdatedAt).getTime() : 0;
+        const rawUpdB = b.lastUpdatedAt ? new Date(b.lastUpdatedAt).getTime() : 0;
+        const updA = Number.isNaN(rawUpdA) ? 0 : rawUpdA;
+        const updB = Number.isNaN(rawUpdB) ? 0 : rawUpdB;
+        if (updB !== updA) return updB - updA;
+        return (a.fullName || '').localeCompare(b.fullName || '', 'ar', { sensitivity: 'base' });
+      }
+
       if (roleFilter === 'new_members') {
-        const timeA = a.registeredAt ? new Date(a.registeredAt).getTime() : 0;
-        const timeB = b.registeredAt ? new Date(b.registeredAt).getTime() : 0;
+        const rawTimeA = a.registeredAt ? new Date(a.registeredAt).getTime() : 0;
+        const rawTimeB = b.registeredAt ? new Date(b.registeredAt).getTime() : 0;
+        const timeA = Number.isNaN(rawTimeA) ? 0 : rawTimeA;
+        const timeB = Number.isNaN(rawTimeB) ? 0 : rawTimeB;
         if (timeB !== timeA) return timeB - timeA;
         const numA = parseInt((a.uniqueCode || '').replace(/\D/g, ''), 10) || 0;
         const numB = parseInt((b.uniqueCode || '').replace(/\D/g, ''), 10) || 0;
@@ -1622,6 +1642,7 @@ export const MakhdomeenView: React.FC<MakhdomeenViewProps> = ({
                     isSelected={selectedIds.includes(member.id)}
                     canManageRoles={canManageRoles}
                     isNewMembersFilter={roleFilter === 'new_members'}
+                    isRecentlyUpdatedFilter={roleFilter === 'recently_updated'}
                     canViewContacts={canViewContacts}
                     isOfficial={isOfficialViewer}
                     isSelfByViewerId={Boolean(currentViewerMember && String(currentViewerMember.id) === String(member.id))}

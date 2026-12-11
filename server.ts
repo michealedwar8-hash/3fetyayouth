@@ -319,6 +319,8 @@ interface AppData {
   eventAuditLogs?: any[];
   eventStaffAssignments?: any[];
   siteTextOverrides?: Record<string, string>;
+  meetingHolidays?: Record<string, { date: string; reason: string; updatedAt: number; updatedBy?: string }>;
+  meetingHolidaysUpdatedAt?: number;
   lastUpdated: string;
 }
 
@@ -399,6 +401,8 @@ function ensureDatabase(initialData?: Partial<AppData>): AppData {
       eventAuditLogs: initialData?.eventAuditLogs || [],
       eventStaffAssignments: initialData?.eventStaffAssignments || [],
       siteTextOverrides: initialData?.siteTextOverrides || {},
+      meetingHolidays: initialData?.meetingHolidays || {},
+      meetingHolidaysUpdatedAt: initialData?.meetingHolidaysUpdatedAt || 0,
       lastUpdated: new Date().toISOString()
     };
     saveDatabase(db);
@@ -427,6 +431,8 @@ function ensureDatabase(initialData?: Partial<AppData>): AppData {
     if (!db.fridayStamps || typeof db.fridayStamps !== 'object') db.fridayStamps = {};
     if (!db.revokedStamps || typeof db.revokedStamps !== 'object') db.revokedStamps = {};
     if (!db.rolePermissions || typeof db.rolePermissions !== 'object') db.rolePermissions = {};
+    if (!db.meetingHolidays || typeof db.meetingHolidays !== 'object') db.meetingHolidays = {};
+    if (typeof db.meetingHolidaysUpdatedAt !== 'number') db.meetingHolidaysUpdatedAt = 0;
     if (!Array.isArray(db.kahootQuizzes)) db.kahootQuizzes = [];
     if (!Array.isArray(db.deletedKahootQuizIds)) db.deletedKahootQuizIds = [];
     if (db.deletedKahootQuizIds.length > 0) {
@@ -1356,7 +1362,9 @@ async function syncStateToCloudflareD1(includePhotos = false): Promise<{ ok: boo
         deletedAnnouncementIds: db.deletedAnnouncementIds || [],
         revokedStamps: db.revokedStamps || {},
         rolePermissions: db.rolePermissions || {},
-        siteTextOverrides: db.siteTextOverrides || {}
+        siteTextOverrides: db.siteTextOverrides || {},
+        meetingHolidays: db.meetingHolidays || {},
+        meetingHolidaysUpdatedAt: db.meetingHolidaysUpdatedAt || 0
       }]
     ];
 
@@ -3349,6 +3357,19 @@ app.post('/api/sync', (req, res) => {
       db.logo = payload.logo;
     }
 
+    if (payload.meetingHolidays && typeof payload.meetingHolidays === 'object') {
+      const incTs = Number(payload.meetingHolidaysUpdatedAt || Date.now());
+      const curTs = Number(db.meetingHolidaysUpdatedAt || 0);
+      if (incTs >= curTs) {
+        db.meetingHolidays = payload.meetingHolidays;
+        db.meetingHolidaysUpdatedAt = incTs;
+        broadcastServerEvent('MEETING_HOLIDAYS_UPDATED', {
+          meetingHolidays: db.meetingHolidays,
+          updatedAt: db.meetingHolidaysUpdatedAt
+        });
+      }
+    }
+
     saveDatabase(db);
     res.json({ success: true, data: db });
   } catch (err: any) {
@@ -4207,6 +4228,8 @@ app.post('/api/assignments', (req, res) => {
     if (Array.isArray(assignments)) {
       if (assignments.length === 0) {
         db.assignments = [];
+      } else if (req.body.replaceAll === true) {
+        db.assignments = assignments.filter((a: any) => a && a.id);
       } else {
         const existingMap = new Map((db.assignments || []).map((a: any) => [a.id, a]));
         assignments.forEach((a: any) => {
@@ -4406,6 +4429,304 @@ app.delete('/api/assignments/:id', (req, res) => {
     saveDatabase(db);
     broadcastServerEvent('ASSIGNMENTS_UPDATED', { assignments: db.assignments });
     res.json({ success: true, id, count: db.assignments.length });
+    persistSystemStateToSupabase(db).catch(() => {});
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// ==========================================
+// SPECIAL LINK CAPABILITY ENDPOINTS (/api/special-link/:token)
+// ==========================================
+function getBaseServerMemberId(id?: string): string {
+  const s = String(id || '').trim();
+  if (!s) return '';
+  if (s === 'reg_owner_main') return 'reg_owner_main';
+  return s.split(':')[0];
+}
+
+function formatServerServantDisplayName(fullName?: string, role?: string): string {
+  const raw = String(fullName || '').trim();
+  if (!raw) return 'خادم';
+  const parts = raw.split(/\s+/).filter(Boolean);
+  const twoNames = parts.slice(0, 2).join(' ') || raw;
+  if (role === 'priest') {
+    return `أبونا ${twoNames.replace(/^أبونا\s*/, '')}`;
+  }
+  return `أ. ${twoNames.replace(/^(أ\.|أستاذ|أ\/)\s*/, '')}`;
+}
+
+function resolveServerSpecialAssignment(db: AppData, rawToken: string) {
+  const cleanToken = String(rawToken || '').trim();
+  if (!cleanToken || cleanToken.length < 8) {
+    return { ok: false as const, status: 404, code: 'INVALID_TOKEN', error: 'رابط التكليف غير صالح أو منتهي الصلاحية.' };
+  }
+  if (db.visitationMode !== 'special') {
+    return { ok: false as const, status: 404, code: 'MODE_GENERAL', error: 'تم إيقاف نظام الافتقاد الخاص أو إلغاء التكليفات الحالية.' };
+  }
+  const assignments = Array.isArray(db.assignments) ? db.assignments : [];
+  const targetIdx = assignments.findIndex(
+    (a: any) => a && typeof a.accessToken === 'string' && a.accessToken.trim() === cleanToken
+  );
+  if (targetIdx < 0) {
+    return { ok: false as const, status: 404, code: 'ASSIGNMENT_NOT_FOUND', error: 'تم إلغاء هذا التكليف أو تغييره برابط جديد ولم يعد الرابط صالحاً.' };
+  }
+  const assignment = assignments[targetIdx];
+  const registrants = Array.isArray(db.registrants) ? db.registrants : [];
+
+  const asgnServBase = assignment.servantId ? getBaseServerMemberId(assignment.servantId) : '';
+  const asgnServBare = asgnServBase.replace(/^reg_member_/, '');
+  const servantRecord = registrants.find((m: any) => {
+    if (!m) return false;
+    const mBase = getBaseServerMemberId(m.id || '');
+    const mBare = mBase.replace(/^reg_member_/, '');
+    if (
+      assignment.servantId &&
+      (m.id === assignment.servantId || (asgnServBase && mBase === asgnServBase) || (asgnServBare && mBare === asgnServBare))
+    ) {
+      return true;
+    }
+    return Boolean(assignment.servantName && m.fullName && m.fullName.trim() === String(assignment.servantName).trim());
+  });
+
+  if (servantRecord && (servantRecord.status === 'cancelled' || servantRecord.status === 'blocked' || servantRecord.role === 'member')) {
+    return { ok: false as const, status: 403, code: 'SERVANT_INACTIVE', error: 'تم إيقاف صلاحية الخادم أو إلغاء التكليف.' };
+  }
+
+  const servantRole = (servantRecord && servantRecord.role) || 'servant';
+  const servantGender = (servantRecord && servantRecord.gender) || 'male';
+  const servantFullName = (servantRecord && servantRecord.fullName) || assignment.servantName || 'خادم';
+  const servantDisplayName = formatServerServantDisplayName(servantFullName, servantRole);
+
+  const assignedSet = new Set<string>();
+  (assignment.assignedMemberIds || []).forEach((aid: string) => {
+    const b = getBaseServerMemberId(aid);
+    const bare = b.replace(/^reg_member_/, '');
+    assignedSet.add(aid);
+    if (b) assignedSet.add(b);
+    if (bare) assignedSet.add(bare);
+  });
+
+  const nonMemberRoles = new Set(['servant', 'service_secretary', 'meeting_secretary', 'community_manager', 'community_owner', 'priest']);
+  const assignedMembers = registrants
+    .filter((m: any) => {
+      if (!m || m.status === 'cancelled' || m.status === 'blocked') return false;
+      if (m.role && nonMemberRoles.has(m.role)) return false;
+      const b = getBaseServerMemberId(m.id || '');
+      const bare = b.replace(/^reg_member_/, '');
+      const orig = m.originalId ? getBaseServerMemberId(String(m.originalId)) : '';
+      return assignedSet.has(m.id) || assignedSet.has(b) || assignedSet.has(bare) || (orig && assignedSet.has(orig));
+    })
+    .map((m: any) => ({
+      id: m.id,
+      uniqueCode: m.uniqueCode || '',
+      fullName: m.fullName || '',
+      gender: m.gender || 'male',
+      phone: m.phone || '',
+      whatsapp: m.whatsapp || m.phone || '',
+      address: m.address || '',
+      photoUrl: m.photoUrl || (m.id === 'reg_owner_main' ? '/owner_portrait.jpg' : '')
+    }));
+
+  const isResponsibleLeader =
+    servantRole === 'priest' ||
+    servantRole === 'meeting_secretary' ||
+    servantRole === 'community_manager' ||
+    servantRole === 'community_owner' ||
+    servantRole === 'service_secretary';
+
+  const delNotes = new Set(Array.isArray(db.deletedVisitationNoteIds) ? db.deletedVisitationNoteIds : []);
+  const allNotes = (Array.isArray(db.visitationNotes) ? db.visitationNotes : []).filter(
+    (n: any) => n && n.id && !delNotes.has(n.id)
+  );
+  const assignedLookup = new Set(assignedMembers.map((m: any) => m.id));
+  const notesCountsByMember: Record<string, number> = {};
+  const notesByMemberForLeader: Record<string, any[]> = {};
+  allNotes.forEach((n: any) => {
+    if (!assignedLookup.has(n.memberId)) return;
+    notesCountsByMember[n.memberId] = (notesCountsByMember[n.memberId] || 0) + 1;
+    if (isResponsibleLeader) {
+      if (!notesByMemberForLeader[n.memberId]) notesByMemberForLeader[n.memberId] = [];
+      notesByMemberForLeader[n.memberId].push(n);
+    }
+  });
+
+  return {
+    ok: true as const,
+    targetIdx,
+    assignment,
+    servant: {
+      id: (servantRecord && servantRecord.id) || assignment.servantId,
+      fullName: servantFullName,
+      displayName: servantDisplayName,
+      role: servantRole,
+      gender: servantGender,
+      isResponsibleLeader
+    },
+    members: assignedMembers,
+    notesCountsByMember,
+    notesByMemberForLeader
+  };
+}
+
+app.get('/api/special-link/:token', (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const db = ensureDatabase();
+  const token = decodeURIComponent(req.params.token || '');
+  const resolved = resolveServerSpecialAssignment(db, token);
+  if (!resolved.ok) {
+    return res.status(resolved.status).json({
+      success: false,
+      revoked: true,
+      code: resolved.code,
+      error: resolved.error
+    });
+  }
+  res.json({
+    success: true,
+    assignment: resolved.assignment,
+    servant: resolved.servant,
+    members: resolved.members,
+    notesCountsByMember: resolved.notesCountsByMember,
+    notesByMemberForLeader: resolved.notesByMemberForLeader
+  });
+});
+
+app.post('/api/special-link/:token/toggle-completed', async (req, res) => {
+  try {
+    res.setHeader('Cache-Control', 'no-store');
+    const token = decodeURIComponent(req.params.token || '');
+    const memberId = String(req.body?.memberId || '').trim();
+    if (!memberId) {
+      return res.status(400).json({ success: false, error: 'memberId مطلوب' });
+    }
+    const db = ensureDatabase();
+    const resolved = resolveServerSpecialAssignment(db, token);
+    if (!resolved.ok) {
+      return res.status(resolved.status).json({
+        success: false,
+        revoked: true,
+        code: resolved.code,
+        error: resolved.error
+      });
+    }
+    const targetMember = resolved.members.find((m: any) => m.id === memberId);
+    if (!targetMember) {
+      return res.status(403).json({ success: false, error: 'هذا المخدوم غير مدرج في تكليفك الحالي' });
+    }
+    if (!db.specialVisitedMembers || typeof db.specialVisitedMembers !== 'object') {
+      db.specialVisitedMembers = {};
+    }
+    const nowIso = new Date().toISOString();
+    const target = { ...db.assignments[resolved.targetIdx] };
+    const actorServant = resolved.servant.displayName || resolved.servant.fullName || target.servantName || 'خادم';
+    const comp = new Set<string>(Array.isArray(target.completedMemberIds) ? target.completedMemberIds : []);
+    const details: Record<string, { visitedBy: string; visitedAt: string }> = { ...(target.completedDetails || {}) };
+    let isCompleted = false;
+
+    if (comp.has(memberId)) {
+      comp.delete(memberId);
+      delete details[memberId];
+      delete db.specialVisitedMembers[memberId];
+      isCompleted = false;
+    } else {
+      comp.add(memberId);
+      details[memberId] = { visitedBy: actorServant, visitedAt: nowIso };
+      db.specialVisitedMembers[memberId] = {
+        memberId,
+        visitedBy: actorServant,
+        visitedAt: nowIso,
+        assignmentId: target.id
+      };
+      isCompleted = true;
+    }
+
+    target.completedMemberIds = Array.from(comp);
+    target.completedDetails = details;
+    db.assignments[resolved.targetIdx] = target;
+
+    saveDatabase(db);
+    broadcastServerEvent('ASSIGNMENTS_UPDATED', {
+      assignments: db.assignments,
+      updatedAssignment: target,
+      specialVisitedMembers: db.specialVisitedMembers
+    });
+    broadcastServerEvent('SPECIAL_VISITATION_UPDATED', {
+      specialVisitedMembers: db.specialVisitedMembers,
+      assignments: db.assignments
+    });
+
+    res.json({
+      success: true,
+      isCompleted,
+      assignment: target,
+      specialVisitedMembers: db.specialVisitedMembers
+    });
+
+    persistSystemStateToSupabase(db).catch(() => {});
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+app.post('/api/special-link/:token/notes', async (req, res) => {
+  try {
+    res.setHeader('Cache-Control', 'no-store');
+    const token = decodeURIComponent(req.params.token || '');
+    const memberId = String(req.body?.memberId || '').trim();
+    const noteText = String(req.body?.notes || '').trim().slice(0, 2000);
+    if (!memberId || !noteText) {
+      return res.status(400).json({ success: false, error: 'memberId والملاحظة مطلوبان' });
+    }
+    const db = ensureDatabase();
+    const resolved = resolveServerSpecialAssignment(db, token);
+    if (!resolved.ok) {
+      return res.status(resolved.status).json({
+        success: false,
+        revoked: true,
+        code: resolved.code,
+        error: resolved.error
+      });
+    }
+    const targetMember = resolved.members.find((m: any) => m.id === memberId);
+    if (!targetMember) {
+      return res.status(403).json({ success: false, error: 'هذا المخدوم غير مدرج في تكليفك الحالي' });
+    }
+    if (!Array.isArray(db.visitationNotes)) db.visitationNotes = [];
+    if (!Array.isArray(db.deletedVisitationNoteIds)) db.deletedVisitationNoteIds = [];
+
+    const nowTs = Date.now();
+    const newNote = {
+      id: `vnote_${nowTs}_${Math.random().toString(36).substring(2, 7)}`,
+      memberId: targetMember.id,
+      memberName: targetMember.fullName,
+      authorName: resolved.servant.displayName || resolved.servant.fullName,
+      authorRole: resolved.servant.role || 'servant',
+      notes: noteText,
+      createdAt: new Date(nowTs).toISOString()
+    };
+
+    db.visitationNotes.unshift(newNote);
+    const delSet = new Set(db.deletedVisitationNoteIds);
+    db.visitationNotes = db.visitationNotes.filter((n: any) => n && n.id && !delSet.has(n.id));
+
+    syncMemberNotesFieldFromVisitation(db, targetMember.id);
+    saveDatabase(db);
+
+    broadcastServerEvent('VISITATION_NOTES_UPDATED', {
+      notes: db.visitationNotes,
+      newNote,
+      deletedNoteIds: db.deletedVisitationNoteIds
+    });
+
+    const memberNotes = db.visitationNotes.filter((n: any) => n && n.memberId === targetMember.id);
+    res.json({
+      success: true,
+      note: newNote,
+      notesCount: memberNotes.length,
+      leaderNotes: resolved.servant.isResponsibleLeader ? memberNotes : undefined
+    });
+
     persistSystemStateToSupabase(db).catch(() => {});
   } catch (err: any) {
     res.status(500).json({ success: false, error: err.message });

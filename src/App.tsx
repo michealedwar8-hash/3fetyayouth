@@ -8,7 +8,16 @@ import { MemberLogin } from './components/MemberLogin';
 import { Registrant, AdminSession, Announcement, UserRole, getMemberGender } from './types';
 import { ROLE_PERMISSIONS, storageService, notificationService, isPermanentCommunityOwner } from './services/storageService';
 import { oneSignalService } from './services/oneSignalService';
-import { clientToMasterPhotoAndDataShield, enforceNuclearStaleCacheReset, getBaseMemberId, isPollingFrozen, ultraNormalizeArabic } from './cloudflareDb';
+import {
+  clientToMasterPhotoAndDataShield,
+  enforceNuclearStaleCacheReset,
+  getBaseMemberId,
+  invalidateCloudflareEdgeVersion,
+  isCloudflareRealtimeConnected,
+  isPollingFrozen,
+  pingAndVerifyCloudflareRealtime,
+  ultraNormalizeArabic
+} from './cloudflareDb';
 import { Crown, Edit3, ArrowRight, CheckCircle2, LayoutDashboard, User } from 'lucide-react';
 
 const PENDING_EVENT_REGISTRATION_KEY = 'three_youths_pending_event_id';
@@ -50,6 +59,39 @@ const OwnerTextEditor = lazy(() =>
 const EditMemberModal = lazy(() =>
   import('./components/EditMemberModal').then(m => ({ default: m.EditMemberModal }))
 );
+const SpecialLinkVisitationPortal = lazy(() =>
+  import('./components/SpecialLinkVisitationPortal').then(m => ({ default: m.SpecialLinkVisitationPortal }))
+);
+
+interface SpecialVisitationRouteParams {
+  slug?: string;
+  token: string;
+}
+
+function parseSpecialVisitationRoute(): SpecialVisitationRouteParams | null {
+  try {
+    if (typeof window === 'undefined') return null;
+    const params = new URLSearchParams(window.location.search);
+    const qToken = params.get('eftekad');
+    if (qToken && qToken.trim()) {
+      return { slug: params.get('s')?.trim() || undefined, token: qToken.trim() };
+    }
+    const twoPartMatch = window.location.pathname.match(/^\/eftekad\/([^/]+)\/([^/]+)\/?$/);
+    if (twoPartMatch && twoPartMatch[2]) {
+      return {
+        slug: decodeURIComponent(twoPartMatch[1]),
+        token: decodeURIComponent(twoPartMatch[2])
+      };
+    }
+    const onePartMatch = window.location.pathname.match(/^\/eftekad\/([^/]+)\/?$/);
+    if (onePartMatch && onePartMatch[1]) {
+      return { token: decodeURIComponent(onePartMatch[1]) };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
 
 const PageSuspenseFallback = (
   <div className="min-h-screen flex items-center justify-center bg-slate-50 font-['Cairo',sans-serif]">
@@ -64,7 +106,12 @@ const ADMIN_SESSION_STORAGE_KEY = 'three_youths_admin_session_v2';
 const MEMBER_SESSION_STORAGE_KEY = 'three_youths_member_session_v2';
 
 export default function App() {
-  const [currentPage, setCurrentPage] = useState<'member_login' | 'register' | 'member_portal' | 'admin_login' | 'admin_dashboard' | 'event_register'>('member_login');
+  const [specialVisitationRoute, setSpecialVisitationRoute] = useState<SpecialVisitationRouteParams | null>(() =>
+    parseSpecialVisitationRoute()
+  );
+  const [currentPage, setCurrentPage] = useState<
+    'member_login' | 'register' | 'member_portal' | 'admin_login' | 'admin_dashboard' | 'event_register' | 'special_visitation_link'
+  >(() => (parseSpecialVisitationRoute() ? 'special_visitation_link' : 'member_login'));
   const [activeEventRegistrationId, setActiveEventRegistrationId] = useState<string | null>(() => {
     try {
       const params = new URLSearchParams(window.location.search);
@@ -159,6 +206,13 @@ export default function App() {
       if (idleTimer) clearTimeout(idleTimer);
       clearInterval(hydrationGuardTimer);
     };
+
+    const directSpecialRoute = parseSpecialVisitationRoute();
+    if (directSpecialRoute?.token) {
+      setSpecialVisitationRoute(directSpecialRoute);
+      setCurrentPage('special_visitation_link');
+      return cleanupStartup;
+    }
 
     if (params.get('view') === 'register' || params.get('page') === 'register') {
       setCurrentPage('register');
@@ -298,19 +352,29 @@ export default function App() {
   // Hook 2: ALWAYS-ON global realtime role/permission/session listeners & background wake-up sync
   // (Separated from session restoration so early returns NEVER disable live permission updates!)
   useEffect(() => {
+    let lastAppWakeAt = 0;
     const handleGlobalVisibilityOrFocus = () => {
       if (isPollingFrozen()) return;
       if (typeof document === 'undefined' || document.visibilityState === 'visible') {
+        const now = Date.now();
+        if (now - lastAppWakeAt < 2500) return;
+        lastAppWakeAt = now;
+        invalidateCloudflareEdgeVersion();
+        pingAndVerifyCloudflareRealtime();
         storageService.fetchLatestServerData(false).catch(() => {});
       }
     };
 
     const handlePageShow = () => {
       if (isPollingFrozen()) return;
-      storageService.fetchLatestServerData(false).catch(() => {});
+      lastAppWakeAt = Date.now();
+      invalidateCloudflareEdgeVersion();
+      pingAndVerifyCloudflareRealtime();
+      storageService.fetchLatestServerData(true).catch(() => {});
     };
 
     const refreshLiveSessionState = () => {
+      if (parseSpecialVisitationRoute()?.token) return;
       try {
         const rawAdmin = sessionStorage.getItem(ADMIN_SESSION_STORAGE_KEY);
         if (rawAdmin) {
@@ -401,17 +465,30 @@ export default function App() {
     });
 
     window.addEventListener('three_youths_session_updated', refreshLiveSessionState);
+    document.addEventListener('visibilitychange', handleGlobalVisibilityOrFocus);
+    window.addEventListener('focus', handleGlobalVisibilityOrFocus);
+    window.addEventListener('pageshow', handlePageShow);
+    window.addEventListener('online', handlePageShow);
 
-    // Single lightweight visibility-aware background sync (25s fallback; live changes arrive in 0ms via WebSocket!)
+    // Adaptive fallback poll: 25s when WebSocket live, 7s when iOS WebSocket is reconnecting
+    let lastFallbackTickAt = Date.now();
     const globalSyncInterval = setInterval(() => {
       if (isPollingFrozen()) return;
       if (typeof document !== 'undefined' && (document.hidden || document.visibilityState !== 'visible')) return;
+      const now = Date.now();
+      const targetGap = isCloudflareRealtimeConnected() ? 25000 : 7000;
+      if (now - lastFallbackTickAt < targetGap) return;
+      lastFallbackTickAt = now;
       storageService.fetchLatestServerData(false).catch(() => {});
-    }, 25000);
+    }, 7000);
 
     return () => {
       unsubStorage();
       window.removeEventListener('three_youths_session_updated', refreshLiveSessionState);
+      document.removeEventListener('visibilitychange', handleGlobalVisibilityOrFocus);
+      window.removeEventListener('focus', handleGlobalVisibilityOrFocus);
+      window.removeEventListener('pageshow', handlePageShow);
+      window.removeEventListener('online', handlePageShow);
       clearInterval(globalSyncInterval);
     };
   }, []);
@@ -513,7 +590,9 @@ export default function App() {
 
   // Listen for announcements and trigger WhatsApp-style push toast & native Service Worker notifications
   useEffect(() => {
+    if (currentPage === 'special_visitation_link' || parseSpecialVisitationRoute()?.token) return;
     const checkLatestAnnouncements = () => {
+      if (parseSpecialVisitationRoute()?.token) return;
       let announcements = storageService.getAnnouncements();
       if (!announcements || announcements.length === 0) return;
 
@@ -723,7 +802,7 @@ export default function App() {
       unsub();
       window.removeEventListener('three_youths_session_updated', handleSessionUpdated);
     };
-  }, [loggedInMember?.id, loggedInMember?.role, adminSession?.id, adminSession?.role]);
+  }, [currentPage, loggedInMember?.id, loggedInMember?.role, adminSession?.id, adminSession?.role]);
 
   // Online presence & Last Seen tracking for active member or admin
   useEffect(() => {
@@ -1014,7 +1093,13 @@ export default function App() {
 
   return (
     <div className="min-h-screen bg-slate-50 font-['Cairo',sans-serif]">
-      
+      {/* 0. Isolated Special Visitation Custom Link Portal */}
+      {currentPage === 'special_visitation_link' && specialVisitationRoute && (
+        <Suspense fallback={PageSuspenseFallback}>
+          <SpecialLinkVisitationPortal token={specialVisitationRoute.token} />
+        </Suspense>
+      )}
+
       {/* 1. Default Landing Page: Unified Login (دخول لجميع الأعضاء والخدام والإدارة والمالك) */}
       {currentPage === 'member_login' && (
         <MemberLogin
@@ -1270,7 +1355,7 @@ export default function App() {
       )}
 
       {/* WhatsApp-Style Push Toast (Lazy-loaded ONLY when an active announcement toast exists) */}
-      {activePushAnnouncement && (
+      {currentPage !== 'special_visitation_link' && activePushAnnouncement && (
         <Suspense fallback={null}>
           <WhatsAppPushToast
             announcement={activePushAnnouncement}
@@ -1296,7 +1381,7 @@ export default function App() {
       )}
 
       {/* Full Announcement Modal (Lazy-loaded ONLY when opened) */}
-      {selectedModalAnnouncement && (() => {
+      {currentPage !== 'special_visitation_link' && selectedModalAnnouncement && (() => {
         const allRegs = storageService.getRegistrants();
         const resolvedViewer = loggedInMember || (adminSession ? allRegs.find(r =>
           (adminSession.id && r.id === adminSession.id) ||
@@ -1327,7 +1412,7 @@ export default function App() {
       })()}
 
       {/* Global Live Site Text Editor (Lazy-loaded ONLY for Community Owner — zero bundle/DOM cost for regular users!) */}
-      {isOwnerAuthenticated && (
+      {currentPage !== 'special_visitation_link' && isOwnerAuthenticated && (
         <Suspense fallback={null}>
           <OwnerTextEditor
             isOwner={isOwnerAuthenticated}
