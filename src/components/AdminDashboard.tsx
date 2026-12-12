@@ -268,7 +268,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   }, [refreshData]);
 
   const handleSelectView = (view: AdminViewType) => {
-    if (view === 'firebase_rules' && currentRole !== 'community_manager') {
+    if (view === 'firebase_rules' && !isPermanentOwnerSession && currentRole !== 'community_owner') {
       return;
     }
     if (view === 'events') {
@@ -391,8 +391,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
   // Immediately redirect away from any view whose permission was revoked in real time
   useEffect(() => {
-    if (activeView === 'firebase_rules' && currentRole !== 'community_manager') {
-      setActiveView(isOwner ? 'makhdomeen' : (canManageVisitation ? 'visitation' : 'birthdays'));
+    if (activeView === 'firebase_rules' && !isOwner) {
+      setActiveView(canManageVisitation ? 'visitation' : 'birthdays');
       return;
     }
     if (isOwner) return;
@@ -908,8 +908,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 </button>
               )}
 
-              {/* 8. إعداد وقواعد السحابة (حصرياً لمدير المجتمع فقط) */}
-              {currentRole === 'community_manager' && (
+              {/* 8. إعداد وقواعد السحابة (حصرياً لمسؤول المجتمع فقط) */}
+              {isOwner && (
                 <div className="pt-2 mt-2 border-t border-slate-800">
                   <button
                     onClick={() => handleSelectView('firebase_rules')}
@@ -1329,7 +1329,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 </button>
               )}
 
-              {currentRole === 'community_manager' && (
+              {isOwner && (
                 <button
                   onClick={() => handleSelectView('firebase_rules')}
                   className={`w-full flex items-center justify-between p-3 rounded-xl text-xs font-bold ${activeView === 'firebase_rules' ? 'bg-emerald-600' : 'bg-slate-800'}`}
@@ -1542,7 +1542,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               />
             )}
 
-            {activeView === 'firebase_rules' && currentRole === 'community_manager' && (
+            {activeView === 'firebase_rules' && isOwner && (
               <FirebaseSetupView />
             )}
           </Suspense>

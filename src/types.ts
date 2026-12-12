@@ -374,6 +374,7 @@ export type AnnouncementTargetAudience =
   | 'attended_today' 
   | 'males_only' 
   | 'females_only'
+  | 'specific_person'
   | 'community_owner_only'
   | 'servant_personal';
 
@@ -391,11 +392,11 @@ export interface AnnouncementViewer {
 export interface Announcement {
   id: string;
   title: string;
-  content: string; // May include placeholder [الاسم الأول] or فلان
+  content: string; // May include placeholder [الاسم الأول] or {name} or فلان
   authorName?: string;
   priority?: 'normal' | 'important' | 'urgent';
   updatedAt?: string;
-  templateType?: 'meeting_reminder_7pm' | 'absence_care_9pm' | 'attendance_thanks' | 'custom' | 'spiritual_word';
+  templateType?: 'meeting_reminder_7pm' | 'absence_care_9pm' | 'attendance_thanks' | 'custom' | 'spiritual_word' | 'specific_person';
   senderRole?: UserRole;
   senderName?: string;
   senderPhotoUrl?: string;
@@ -408,6 +409,7 @@ export interface Announcement {
   imageUrl?: string;
   expiresAt?: string;
   targetUserId?: string;
+  targetMemberName?: string;
   targetServantName?: string;
   isVisitationTaskAlert?: boolean;
 }

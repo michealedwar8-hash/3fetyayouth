@@ -648,6 +648,8 @@ export default function App() {
                 .replace(/\[الاسم الأول\]/g, firstName)
                 .replace(/\[الاسم الاول\]/g, firstName)
                 .replace(/\[الاسم\]/g, firstName)
+                .replace(/\{name\}/gi, firstName)
+                .replace(/\{first_name\}/gi, firstName)
                 .replace(/\bفلان\b/g, firstName);
 
               oneSignalService.showNativeServiceWorkerNotification({

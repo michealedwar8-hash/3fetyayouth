@@ -889,6 +889,7 @@ export const oneSignalService = {
           templateType?: string;
           targetAudience?: string;
           targetUserId?: string;
+          targetMemberName?: string;
           targetServantName?: string;
           senderRole?: string;
           senderName?: string;
@@ -918,6 +919,7 @@ export const oneSignalService = {
               announcementId: annOrTitle.id,
               targetAudience: annOrTitle.targetAudience || 'all',
               targetUserId: annOrTitle.targetUserId,
+              targetMemberName: annOrTitle.targetMemberName,
               targetServantName: annOrTitle.targetServantName,
               senderRole: annOrTitle.senderRole,
               senderName: annOrTitle.senderName,
@@ -948,6 +950,7 @@ export const oneSignalService = {
         senderName: (payload as any).senderName || OFFICIAL_NOTIFICATION_TITLE,
         targetAudience: payload.targetAudience || 'all',
         targetUserId: (payload as any).targetUserId || undefined,
+        targetMemberName: (payload as any).targetMemberName || undefined,
         targetServantName: (payload as any).targetServantName || undefined,
         isVisitationTaskAlert: isObj ? Boolean(annOrTitle.isVisitationTaskAlert) : false,
         targetDate: isObj ? annOrTitle.targetDate : undefined,

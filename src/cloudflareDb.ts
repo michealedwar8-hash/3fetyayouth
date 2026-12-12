@@ -5671,8 +5671,9 @@ export const TABLE_COLUMNS: Record<string, Set<string>> = {
     'id', 'registrantId', 'registrantName', 'uniqueCode', 'registrantPhotoUrl', 'date', 'timestamp', 'scannedAt', 'timeString', 'orderNumber', 'method'
   ]),
   announcements: new Set([
-    'id', 'title', 'content', 'templateType', 'senderRole', 'senderName',
-    'senderPhotoUrl', 'targetAudience', 'createdAt', 'reactions', 'pinned', 'viewers'
+    'id', 'title', 'content', 'authorName', 'priority', 'templateType', 'senderRole', 'senderName',
+    'senderPhotoUrl', 'targetAudience', 'targetUserId', 'targetMemberName', 'targetServantName',
+    'targetDate', 'isVisitationTaskAlert', 'imageUrl', 'createdAt', 'reactions', 'pinned', 'viewers'
   ]),
   blocked_users: new Set([
     'id', 'fullName', 'phone', 'whatsapp', 'uniqueCode', 'ipAddress', 'reason', 'blockedAt', 'blockedBy'

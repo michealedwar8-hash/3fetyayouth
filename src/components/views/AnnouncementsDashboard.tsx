@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef, useMemo } from 'react';
+import React, { useState, useEffect, useRef, useMemo, useCallback } from 'react';
 import {
   Sparkles,
   Send,
@@ -10,6 +10,19 @@ import {
   Trash2,
   ZoomIn,
   Eye,
+  MessageCircle,
+  RefreshCw,
+  Settings,
+  AlertTriangle,
+  Wifi,
+  WifiOff,
+  Phone,
+  Save,
+  UserPlus,
+  QrCode,
+  Loader2,
+  Search,
+  User,
 } from 'lucide-react';
 import {
   Announcement,
@@ -22,13 +35,58 @@ import {
   isAnnouncementExpired as checkAnnouncementExpired,
 } from '../../services/storageService';
 import { oneSignalService } from '../../services/oneSignalService';
+import {
+  localWhatsAppService,
+  LocalWhatsAppStatus,
+  LocalWhatsAppBulkUser,
+  normalizeTemplateForWhatsAppServer,
+} from '../../services/localWhatsAppService';
 
 export type AnnouncementTemplateType =
   | 'meeting_reminder_7pm'
   | 'absence_care_9pm'
   | 'attendance_thanks'
   | 'spiritual_word'
+  | 'specific_person'
   | 'custom';
+
+const WA_COUNTRY_OPTIONS = [
+  { code: '249', name: 'السودان', flag: '🇸🇩', example: '912345678' },
+  { code: '20', name: 'مصر', flag: '🇪🇬', example: '1012345678' },
+] as const;
+
+function normalizeWaCountryCode(code?: string): '249' | '20' {
+  const digits = String(code || '').replace(/\D/g, '');
+  return digits === '20' ? '20' : '249';
+}
+
+function parsePhoneWithCountryCode(
+  rawPhone: string,
+  fallbackCode?: string
+): { countryCode: '249' | '20'; localPhone: string } {
+  const fallback = normalizeWaCountryCode(fallbackCode);
+  const digits = String(rawPhone || '').replace(/\D/g, '');
+  if (!digits) return { countryCode: fallback, localPhone: '' };
+  if (digits.startsWith('249') && digits.length >= 11) {
+    return { countryCode: '249', localPhone: digits.slice(3) };
+  }
+  if (digits.startsWith('20') && digits.length >= 11) {
+    return { countryCode: '20', localPhone: digits.slice(2) };
+  }
+  return { countryCode: fallback, localPhone: digits.replace(/^0+/, '') };
+}
+
+function buildFullInternationalPhone(countryCode: string, localPhoneInput: string): string {
+  const code = normalizeWaCountryCode(countryCode);
+  const digits = String(localPhoneInput || '').replace(/\D/g, '');
+  if (!digits) return '';
+  if (digits.startsWith(code) && digits.length >= code.length + 8) {
+    return digits;
+  }
+  const trimmedLocal = digits.replace(/^0+/, '');
+  if (!trimmedLocal) return '';
+  return `${code}${trimmedLocal}`;
+}
 
 export interface AnnouncementsDashboardProps {
   currentUserRole: UserRole;
@@ -82,6 +140,16 @@ const ANNOUNCEMENT_TEMPLATES: {
       'يا [الاسم الأول]، تذكر قول الرب: «فَرِحْتُ بِالْقَائِلِينَ لِي: إِلَى بَيْتِ الرَّبِّ نَذْهَبُ» (مز 122:1). يومك مبارك ومليان سلام! 🕊️✨',
     target: 'all',
     description: 'آية تشجيعية وبركة روحية لجميع الشباب.',
+  },
+  {
+    id: 'specific_person',
+    name: 'رسالة أو تنبيه خاص لشخص محدد 👤',
+    title: 'رسالة خاصة لك من اجتماع الشباب 🕊️',
+    content:
+      'أهلاً يا {name}، نرسل لك هذه الرسالة الخاصة من اجتماع الثلاثة فتية... نرجو منك التواصل أو المراجعة معنا بمحبة! ❤️🕊️',
+    target: 'specific_person',
+    description:
+      'اختيار مخدوم معين أو أي شخص في الموقع لإرسال الإعلان أو رسالة الواتساب له وحده فقط.',
   },
   {
     id: 'custom',
@@ -147,14 +215,19 @@ export const AnnouncementsDashboard: React.FC<AnnouncementsDashboardProps> = ({
   const [announcements, setAnnouncements] = useState<Announcement[]>(() =>
     storageService.getAnnouncements()
   );
+  const [liveSyncTick, setLiveSyncTick] = useState(0);
   const [isCreateModalOpen, setIsCreateModalOpen] = useState(false);
   const [filterMode, setFilterMode] = useState<'today_active' | 'all'>('today_active');
 
   useEffect(() => {
     const unsub = storageService.subscribe(() => {
       setAnnouncements(storageService.getAnnouncements());
+      setLiveSyncTick((t) => t + 1);
     });
-    const onCustom = () => setAnnouncements(storageService.getAnnouncements());
+    const onCustom = () => {
+      setAnnouncements(storageService.getAnnouncements());
+      setLiveSyncTick((t) => t + 1);
+    };
     window.addEventListener('three_youths_announcements_updated', onCustom);
     storageService
       .fetchLiveAnnouncementsFromCloud(true)
@@ -174,10 +247,44 @@ export const AnnouncementsDashboard: React.FC<AnnouncementsDashboardProps> = ({
   const [isCompressingImage, setIsCompressingImage] = useState(false);
   const [targetAudience, setTargetAudience] =
     useState<AnnouncementTargetAudience>('all');
+  const [selectedTargetUserId, setSelectedTargetUserId] = useState<string>('');
+  const [targetPersonSearch, setTargetPersonSearch] = useState<string>('');
   const [senderIdentityMode, setSenderIdentityMode] = useState<'personal' | 'meeting'>('personal');
   const [successBanner, setSuccessBanner] = useState<string | null>(null);
   const [zoomedImage, setZoomedImage] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const contentTextareaRef = useRef<HTMLTextAreaElement | null>(null);
+
+  // Local WhatsApp Server Integration State (http://localhost:3001)
+  const [waStatus, setWaStatus] = useState<LocalWhatsAppStatus | null>(null);
+  const [isCheckingWaStatus, setIsCheckingWaStatus] = useState(false);
+  const [waServerError, setWaServerError] = useState<string | null>(null);
+  const [isSendingWhatsApp, setIsSendingWhatsApp] = useState(false);
+  const [waSendFeedback, setWaSendFeedback] = useState<{
+    type: 'success' | 'error';
+    message: string;
+  } | null>(null);
+
+  // WhatsApp Settings & Change Number Modal State
+  const [isWaSettingsModalOpen, setIsWaSettingsModalOpen] = useState(false);
+  const [waMeetingName, setWaMeetingName] = useState(
+    () => localWhatsAppService.getCachedSettings().meetingName || 'اجتماع الثلاثة فتية للشباب السوداني'
+  );
+  const [waCountryCode, setWaCountryCode] = useState<'249' | '20'>(() => {
+    const cached = localWhatsAppService.getCachedSettings();
+    return parsePhoneWithCountryCode(cached.meetingPhone, cached.countryCode).countryCode;
+  });
+  const [waMeetingPhone, setWaMeetingPhone] = useState(() => {
+    const cached = localWhatsAppService.getCachedSettings();
+    return parsePhoneWithCountryCode(cached.meetingPhone, cached.countryCode).localPhone;
+  });
+  const [waResetContactsOnChange, setWaResetContactsOnChange] = useState(true);
+  const [isSavingWaSettings, setIsSavingWaSettings] = useState(false);
+  const [isChangingWaNumber, setIsChangingWaNumber] = useState(false);
+  const [waSettingsFeedback, setWaSettingsFeedback] = useState<{
+    type: 'success' | 'error' | 'qr_prompt';
+    message: string;
+  } | null>(null);
 
   const [inspectingAnnouncement, setInspectingAnnouncement] =
     useState<Announcement | null>(null);
@@ -192,6 +299,75 @@ export const AnnouncementsDashboard: React.FC<AnnouncementsDashboardProps> = ({
     currentUserRole === 'service_secretary' ||
     currentUserRole === 'servant';
 
+  const fetchWhatsAppStatus = useCallback(async (syncSettingsFields = false) => {
+    setIsCheckingWaStatus(true);
+    const res = await localWhatsAppService.getStatus();
+    if (res.ok && res.data) {
+      setWaStatus(res.data);
+      setWaServerError(null);
+      if (syncSettingsFields) {
+        const nextName =
+          res.data.settings.meetingName || res.data.connectedAccountName || '';
+        const nextPhone =
+          res.data.settings.meetingPhone || res.data.connectedAccountPhone || '';
+        const nextCountry = res.data.settings.countryCode || '';
+        if (nextName) setWaMeetingName(nextName);
+        if (nextPhone || nextCountry) {
+          const parsedPhone = parsePhoneWithCountryCode(nextPhone, nextCountry);
+          setWaCountryCode(parsedPhone.countryCode);
+          if (nextPhone) setWaMeetingPhone(parsedPhone.localPhone);
+        }
+      }
+    } else {
+      setWaStatus(null);
+      setWaServerError(
+        res.error ||
+          'تعذر الاتصال بخادم الواتساب المحلي (http://localhost:3001). يرجى تشغيل خادم الواتساب على جهاز اللابتوب.'
+      );
+    }
+    setIsCheckingWaStatus(false);
+    return res;
+  }, []);
+
+  // Automatically check local WhatsApp server status on mount
+  useEffect(() => {
+    if (!canManage) return;
+    fetchWhatsAppStatus(true);
+  }, [canManage, fetchWhatsAppStatus]);
+
+  // While a background WhatsApp send is running, calmly refresh /status every 4s until finished
+  useEffect(() => {
+    if (!canManage || !waStatus?.isSending) return;
+    const timer = setInterval(() => {
+      fetchWhatsAppStatus(false);
+    }, 4000);
+    return () => clearInterval(timer);
+  }, [canManage, waStatus?.isSending, fetchWhatsAppStatus]);
+
+  const handleOpenWaSettingsModal = async () => {
+    setWaSettingsFeedback(null);
+    setIsWaSettingsModalOpen(true);
+    const res = await fetchWhatsAppStatus(true);
+    if (!res.ok && waStatus?.settings) {
+      if (waStatus.settings.meetingName) setWaMeetingName(waStatus.settings.meetingName);
+      if (waStatus.settings.meetingPhone || waStatus.settings.countryCode) {
+        const parsedPhone = parsePhoneWithCountryCode(
+          waStatus.settings.meetingPhone,
+          waStatus.settings.countryCode
+        );
+        setWaCountryCode(parsedPhone.countryCode);
+        if (waStatus.settings.meetingPhone) setWaMeetingPhone(parsedPhone.localPhone);
+      }
+    }
+  };
+
+  const handleOpenCreateModal = () => {
+    setWaSendFeedback(null);
+    setTargetPersonSearch('');
+    setIsCreateModalOpen(true);
+    fetchWhatsAppStatus(false);
+  };
+
   const cairoNow = new Date(
     new Date().toLocaleString('en-US', { timeZone: 'Africa/Cairo' })
   );
@@ -199,43 +375,96 @@ export const AnnouncementsDashboard: React.FC<AnnouncementsDashboardProps> = ({
     cairoNow.getMonth() + 1
   ).padStart(2, '0')}-${String(cairoNow.getDate()).padStart(2, '0')}`;
 
-  const absentMembersToday = useMemo(
-    () => storageService.getAbsentMembersForDate(todayStr),
-    [registrants, todayStr]
-  );
-  const attendedMembersToday = useMemo(
-    () => storageService.getAttendedMembersForDate(todayStr),
-    [registrants, todayStr]
-  );
-  const maleRegistrants = useMemo(
-    () =>
-      registrants.filter(
-        (r) => r.status === 'active' && (r.gender || 'male') === 'male'
-      ),
-    [registrants]
-  );
-  const femaleRegistrants = useMemo(
-    () =>
-      registrants.filter((r) => r.status === 'active' && r.gender === 'female'),
+  const activeRegistrants = useMemo(
+    () => registrants.filter((r) => r.status === 'active'),
     [registrants]
   );
 
-  const targetCount = useMemo(() => {
-    if (targetAudience === 'all')
-      return registrants.filter((r) => r.status === 'active').length;
-    if (targetAudience === 'absent_today') return absentMembersToday.length;
-    if (targetAudience === 'attended_today') return attendedMembersToday.length;
-    if (targetAudience === 'males_only') return maleRegistrants.length;
-    if (targetAudience === 'females_only') return femaleRegistrants.length;
-    return registrants.filter((r) => r.status === 'active').length;
+  const absentMembersToday = useMemo(
+    () => storageService.getAbsentMembersForDate(todayStr),
+    [registrants, todayStr, liveSyncTick]
+  );
+  const attendedMembersToday = useMemo(
+    () => storageService.getAttendedMembersForDate(todayStr),
+    [registrants, todayStr, liveSyncTick]
+  );
+  const maleRegistrants = useMemo(
+    () =>
+      activeRegistrants.filter((r) => (r.gender || 'male') === 'male'),
+    [activeRegistrants]
+  );
+  const femaleRegistrants = useMemo(
+    () => activeRegistrants.filter((r) => r.gender === 'female'),
+    [activeRegistrants]
+  );
+
+  const selectablePeopleList = useMemo(
+    () =>
+      [...activeRegistrants].sort((a, b) =>
+        (a.fullName || '').localeCompare(b.fullName || '', 'ar')
+      ),
+    [activeRegistrants]
+  );
+
+  const selectedTargetMember = useMemo(
+    () => activeRegistrants.find((r) => r.id === selectedTargetUserId) || null,
+    [activeRegistrants, selectedTargetUserId]
+  );
+
+  const filteredSelectablePeople = useMemo(() => {
+    const q = targetPersonSearch.trim().toLowerCase();
+    if (!q) return selectablePeopleList;
+    const qDigits = q.replace(/\D/g, '');
+    return selectablePeopleList.filter((person) => {
+      const nameMatch = (person.fullName || '').toLowerCase().includes(q);
+      const codeMatch = (person.uniqueCode || '').toLowerCase().includes(q);
+      const phoneStr = `${person.whatsapp || ''} ${person.phone || ''}`;
+      const phoneMatch =
+        qDigits.length >= 2 && phoneStr.replace(/\D/g, '').includes(qDigits);
+      return nameMatch || codeMatch || phoneMatch;
+    });
+  }, [selectablePeopleList, targetPersonSearch]);
+
+  // Exact list of real members matching the currently selected target audience
+  const targetMembersList = useMemo<Registrant[]>(() => {
+    if (targetAudience === 'all') return activeRegistrants;
+    if (targetAudience === 'absent_today') return absentMembersToday;
+    if (targetAudience === 'attended_today') return attendedMembersToday;
+    if (targetAudience === 'males_only') return maleRegistrants;
+    if (targetAudience === 'females_only') return femaleRegistrants;
+    if (targetAudience === 'specific_person') {
+      return selectedTargetMember ? [selectedTargetMember] : [];
+    }
+    return activeRegistrants;
   }, [
     targetAudience,
-    registrants,
+    activeRegistrants,
     absentMembersToday,
     attendedMembersToday,
     maleRegistrants,
     femaleRegistrants,
+    selectedTargetMember,
   ]);
+
+  const targetCount = targetMembersList.length;
+
+  // Deduplicated { name, phone } payload array for the local WhatsApp server
+  const targetWhatsAppUsers = useMemo<LocalWhatsAppBulkUser[]>(() => {
+    const seenPhones = new Set<string>();
+    const list: LocalWhatsAppBulkUser[] = [];
+    for (let i = 0; i < targetMembersList.length; i++) {
+      const m = targetMembersList[i];
+      if (!m) continue;
+      const name = String(m.fullName || '').trim();
+      const rawPhone = String(m.whatsapp || m.phone || '').trim();
+      const digitsOnly = rawPhone.replace(/\D/g, '');
+      if (!name || digitsOnly.length < 7) continue;
+      if (seenPhones.has(digitsOnly)) continue;
+      seenPhones.add(digitsOnly);
+      list.push({ name, phone: rawPhone });
+    }
+    return list;
+  }, [targetMembersList]);
 
   const currentViewerMember = useMemo(
     () =>
@@ -265,24 +494,30 @@ export const AnnouncementsDashboard: React.FC<AnnouncementsDashboardProps> = ({
     }
   }, [announcements.length, currentViewerMember?.id]);
 
+  // Live preview always reflects the FIRST person in the currently selected target audience
   const previewSampleMember = useMemo<Registrant>(
     () =>
-      registrants[0] || {
+      targetMembersList[0] ||
+      activeRegistrants[0] || {
         id: 'preview',
         fullName: 'مارك يوسف حنا',
         uniqueCode: 'TY-1001',
         phone: '01234567890',
         whatsapp: '01234567890',
         gender: 'male',
-        photoUrl:
-          'https://images.unsplash.com/photo-1534528741775-53994a69daeb?w=500&auto=format&fit=crop&q=80',
+        photoUrl: '',
         role: 'member',
         status: 'active',
         registeredAt: new Date().toISOString(),
         qrData: 'TY-1001',
         dob: '2000-01-01',
       },
-    [registrants]
+    [targetMembersList, activeRegistrants]
+  );
+
+  const normalizedWhatsAppTemplate = useMemo(
+    () => normalizeTemplateForWhatsAppServer(content),
+    [content]
   );
 
   const previewFormattedText = useMemo(
@@ -290,6 +525,11 @@ export const AnnouncementsDashboard: React.FC<AnnouncementsDashboardProps> = ({
       storageService.formatAnnouncementTextForMember(content, previewSampleMember),
     [content, previewSampleMember]
   );
+
+  const previewWhatsAppText = useMemo(() => {
+    const firstPersonName = previewSampleMember.fullName.trim();
+    return normalizedWhatsAppTemplate.replace(/\{name\}/gi, firstPersonName);
+  }, [normalizedWhatsAppTemplate, previewSampleMember.fullName]);
 
   const handleSelectTemplate = (tplId: AnnouncementTemplateType) => {
     setTemplateType(tplId);
@@ -301,8 +541,191 @@ export const AnnouncementsDashboard: React.FC<AnnouncementsDashboardProps> = ({
     }
   };
 
-  const handleInsertPlaceholder = (token: string) => {
-    setContent((prev) => `${prev} ${token}`);
+  // Inserts `{name}` at the exact cursor position in the message editor if not already present
+  const handleInsertNameAtCursor = () => {
+    if (content.includes('{name}')) return;
+    const token = '{name}';
+    const textarea = contentTextareaRef.current;
+    if (textarea) {
+      const start = textarea.selectionStart ?? content.length;
+      const end = textarea.selectionEnd ?? content.length;
+      const before = content.slice(0, start);
+      const after = content.slice(end);
+      const needsLeadingSpace = before.length > 0 && !/\s$/.test(before);
+      const needsTrailingSpace = after.length > 0 && !/^\s/.test(after);
+      const inserted = `${needsLeadingSpace ? ' ' : ''}${token}${needsTrailingSpace ? ' ' : ''}`;
+      const nextValue = `${before}${inserted}${after}`;
+      const nextCursor = start + inserted.length;
+      setContent(nextValue);
+      requestAnimationFrame(() => {
+        textarea.focus();
+        textarea.setSelectionRange(nextCursor, nextCursor);
+      });
+    } else {
+      setContent((prev) => (prev.trim() ? `${prev} ${token}` : token));
+    }
+  };
+
+  const handleSendWhatsAppBulk = async () => {
+    if (
+      !waStatus?.connected ||
+      waStatus.isSending ||
+      isSendingWhatsApp ||
+      targetWhatsAppUsers.length === 0 ||
+      !content.trim()
+    ) {
+      return;
+    }
+
+    setIsSendingWhatsApp(true);
+    setWaSendFeedback(null);
+
+    const countryCodeToUse =
+      waStatus.settings.countryCode?.trim() || waCountryCode.trim() || '249';
+
+    const res = await localWhatsAppService.sendBulk({
+      users: targetWhatsAppUsers,
+      template: normalizedWhatsAppTemplate,
+      countryCode: countryCodeToUse,
+    });
+
+    setIsSendingWhatsApp(false);
+
+    if (res.ok) {
+      setWaStatus((prev) => (prev ? { ...prev, isSending: true } : prev));
+      const msg =
+        targetAudience === 'specific_person' && selectedTargetMember
+          ? `بدأ إرسال رسالة الواتساب الخاصة إلى ${selectedTargetMember.fullName} بنجاح عبر خادم الواتساب المحلي.`
+          : `بدأ إرسال الرسائل عبر واتساب في الخلفية بأمان إلى ${targetWhatsAppUsers.length} شخص مع الفاصل الزمني، وستصل بطاقة جهة الاتصال تلقائياً لأول مرة فقط.`;
+      setWaSendFeedback({ type: 'success', message: msg });
+      setSuccessBanner(msg);
+      setTimeout(() => setSuccessBanner(null), 8000);
+    } else {
+      if (res.unreachable) {
+        setWaStatus(null);
+        setWaServerError(res.error || null);
+      }
+      setWaSendFeedback({
+        type: 'error',
+        message:
+          res.error ||
+          'تعذر الوصول لخادم الواتساب المحلي. يرجى التأكد من تشغيل خادم الواتساب على جهاز اللابتوب.',
+      });
+    }
+  };
+
+  const fullFormattedWaPhone = useMemo(
+    () => buildFullInternationalPhone(waCountryCode, waMeetingPhone),
+    [waCountryCode, waMeetingPhone]
+  );
+
+  const handleSaveWaSettings = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (isSavingWaSettings || isChangingWaNumber) return;
+    const cleanCountryCode = normalizeWaCountryCode(waCountryCode);
+    const fullPhone = buildFullInternationalPhone(cleanCountryCode, waMeetingPhone);
+    if (!fullPhone || fullPhone.length < 10) {
+      setWaSettingsFeedback({
+        type: 'error',
+        message: 'يرجى اختيار رمز الدولة وإدخال رقم هاتف صحيح للاجتماع.',
+      });
+      return;
+    }
+
+    setIsSavingWaSettings(true);
+    setWaSettingsFeedback(null);
+
+    const nextSettings = {
+      meetingName: waMeetingName.trim(),
+      meetingPhone: fullPhone,
+      countryCode: cleanCountryCode,
+    };
+
+    const res = await localWhatsAppService.updateSettings(nextSettings);
+
+    setIsSavingWaSettings(false);
+    if (res.ok) {
+      setWaStatus((prev) =>
+        prev
+          ? {
+              ...prev,
+              settings: nextSettings,
+            }
+          : prev
+      );
+      setWaSettingsFeedback({
+        type: 'success',
+        message: 'تم حفظ بيانات الاجتماع في خادم الواتساب بنجاح دون فصل الجلسة الحالية.',
+      });
+      await fetchWhatsAppStatus(true);
+    } else {
+      if (res.unreachable) {
+        setWaStatus(null);
+        setWaServerError(res.error || null);
+      }
+      setWaSettingsFeedback({
+        type: 'error',
+        message:
+          res.error ||
+          'تعذر الاتصال بخادم الواتساب المحلي. يرجى التأكد من تشغيله على جهاز اللابتوب.',
+      });
+    }
+  };
+
+  const handleChangeWaNumber = async () => {
+    if (isChangingWaNumber || isSavingWaSettings) return;
+    const cleanCountryCode = normalizeWaCountryCode(waCountryCode);
+    const fullPhone = buildFullInternationalPhone(cleanCountryCode, waMeetingPhone);
+    if (!fullPhone || fullPhone.length < 10) {
+      setWaSettingsFeedback({
+        type: 'error',
+        message: 'يرجى اختيار رمز الدولة وإدخال رقم هاتف صحيح للاجتماع قبل تغيير رقم الواتساب المربوط.',
+      });
+      return;
+    }
+
+    setIsChangingWaNumber(true);
+    setWaSettingsFeedback(null);
+
+    const nextSettings = {
+      meetingName: waMeetingName.trim(),
+      meetingPhone: fullPhone,
+      countryCode: cleanCountryCode,
+    };
+
+    const res = await localWhatsAppService.changeNumber({
+      ...nextSettings,
+      resetContacts: waResetContactsOnChange,
+    });
+
+    setIsChangingWaNumber(false);
+    if (res.ok) {
+      setWaStatus((prev) =>
+        prev
+          ? {
+              ...prev,
+              settings: nextSettings,
+            }
+          : prev
+      );
+      setWaSettingsFeedback({
+        type: 'qr_prompt',
+        message:
+          'تم فصل الجلسة القديمة وحفظ بيانات الرقم الجديد بنجاح. يرجى فتح نافذة خادم الواتساب على جهاز اللابتوب الآن ومسح الرمز المربع (QR Code) الجديد بالرقم الجديد لإتمام الربط.',
+      });
+      await fetchWhatsAppStatus(true);
+    } else {
+      if (res.unreachable) {
+        setWaStatus(null);
+        setWaServerError(res.error || null);
+      }
+      setWaSettingsFeedback({
+        type: 'error',
+        message:
+          res.error ||
+          'تعذر الوصول لخادم الواتساب المحلي. يرجى تشغيل خادم الواتساب على جهاز اللابتوب.',
+      });
+    }
   };
 
   const handleImageUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -337,6 +760,13 @@ export const AnnouncementsDashboard: React.FC<AnnouncementsDashboardProps> = ({
   const handlePublish = (e: React.FormEvent) => {
     e.preventDefault();
     if (!title.trim() || !content.trim()) return;
+    if (targetAudience === 'specific_person' && !selectedTargetMember) {
+      setWaSendFeedback({
+        type: 'error',
+        message: 'يرجى اختيار المخدوم أو الشخص المستهدف من القائمة قبل نشر الإعلان الخاص.',
+      });
+      return;
+    }
     const senderPhotoUrl =
       currentUserRole === 'priest' && senderIdentityMode === 'personal'
         ? currentViewerMember?.photoUrl
@@ -356,6 +786,10 @@ export const AnnouncementsDashboard: React.FC<AnnouncementsDashboardProps> = ({
       authorName: chosenSenderName,
       senderPhotoUrl,
       targetAudience,
+      targetUserId:
+        targetAudience === 'specific_person' ? selectedTargetMember?.id : undefined,
+      targetMemberName:
+        targetAudience === 'specific_person' ? selectedTargetMember?.fullName : undefined,
       targetDate: todayStr,
       pinned: true,
     });
@@ -365,7 +799,9 @@ export const AnnouncementsDashboard: React.FC<AnnouncementsDashboardProps> = ({
     setImageUrl('');
     setIsCreateModalOpen(false);
     setSuccessBanner(
-      `تم نشر وتوجيه الإعلان إلى ${targetCount} مخدوم وإرسال إشعار الهاتف الفوري بنجاح! 🚀`
+      targetAudience === 'specific_person' && selectedTargetMember
+        ? `تم نشر وتوجيه الإعلان الخاص إلى ${selectedTargetMember.fullName} وحده وإرسال إشعار الهاتف الفوري بنجاح! 🚀`
+        : `تم نشر وتوجيه الإعلان إلى ${targetCount} مخدوم وإرسال إشعار الهاتف الفوري بنجاح! 🚀`
     );
     setTimeout(() => setSuccessBanner(null), 4000);
     onRefresh?.();
@@ -398,21 +834,33 @@ export const AnnouncementsDashboard: React.FC<AnnouncementsDashboardProps> = ({
 
   const visibleAnnouncements = useMemo(
     () =>
-      announcements.filter((ann) =>
-        ann.isVisitationTaskAlert ||
-        ann.targetAudience === 'servant_personal' ||
-        (ann.title?.includes('تكليف افتقاد') &&
-          (ann.targetUserId || ann.targetServantName))
-          ? storageService.isMemberTargetedByAnnouncement(
-              ann,
-              currentViewerMember,
-              currentUserRole,
-              currentUserName,
-              currentViewerMember?.id
-            )
-          : true
-      ),
-    [announcements, currentViewerMember, currentUserRole, currentUserName]
+      announcements.filter((ann) => {
+        if (
+          ann.isVisitationTaskAlert ||
+          ann.targetAudience === 'servant_personal' ||
+          (ann.title?.includes('تكليف افتقاد') &&
+            (ann.targetUserId || ann.targetServantName))
+        ) {
+          return storageService.isMemberTargetedByAnnouncement(
+            ann,
+            currentViewerMember,
+            currentUserRole,
+            currentUserName,
+            currentViewerMember?.id
+          );
+        }
+        if (ann.targetAudience === 'specific_person' && !canManage) {
+          return storageService.isMemberTargetedByAnnouncement(
+            ann,
+            currentViewerMember,
+            currentUserRole,
+            currentUserName,
+            currentViewerMember?.id
+          );
+        }
+        return true;
+      }),
+    [announcements, currentViewerMember, currentUserRole, currentUserName, canManage]
   );
 
   const todayActiveAnnouncements = useMemo(
@@ -462,7 +910,7 @@ export const AnnouncementsDashboard: React.FC<AnnouncementsDashboardProps> = ({
           {canManage && (
             <button
               type="button"
-              onClick={() => setIsCreateModalOpen(true)}
+              onClick={handleOpenCreateModal}
               className="px-5 py-3 rounded-2xl bg-gradient-to-r from-blue-500 to-cyan-500 hover:from-blue-600 hover:to-cyan-600 text-white font-black text-sm shadow-lg shadow-blue-500/30 flex items-center gap-2 transition shrink-0 transform hover:scale-[1.02] active:scale-95 cursor-pointer"
             >
               <Send className="w-4 h-4" />
@@ -472,11 +920,164 @@ export const AnnouncementsDashboard: React.FC<AnnouncementsDashboardProps> = ({
         </div>
       </div>
 
+      {/* Local WhatsApp Server Status Bar (http://localhost:3001) */}
+      {canManage && (
+        <div className="bg-white rounded-3xl p-4 sm:p-5 border border-slate-200/90 shadow-xs space-y-3">
+          <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+            <div className="flex items-start sm:items-center gap-3.5 min-w-0">
+              <div
+                className={`w-11 h-11 rounded-2xl flex items-center justify-center shrink-0 border ${
+                  waStatus?.connected && waStatus.isSending
+                    ? 'bg-blue-50 text-blue-700 border-blue-200'
+                    : waStatus?.connected
+                    ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                    : 'bg-rose-50 text-rose-700 border-rose-200'
+                }`}
+              >
+                {waStatus?.connected ? (
+                  <Wifi className="w-5 h-5" />
+                ) : (
+                  <WifiOff className="w-5 h-5" />
+                )}
+              </div>
+
+              <div className="min-w-0 flex-1 space-y-1">
+                <div className="flex items-center gap-2 flex-wrap">
+                  <span className="text-sm font-black text-slate-900">
+                    خادم الواتساب المحلي
+                  </span>
+
+                  {waStatus?.connected && waStatus.isSending ? (
+                    <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-lg text-[11px] font-bold bg-blue-50 text-blue-800 border border-blue-200">
+                      <Loader2 className="w-3 h-3 animate-spin shrink-0" />
+                      <span>جاري الإرسال حالياً</span>
+                    </span>
+                  ) : waStatus?.connected ? (
+                    <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-lg text-[11px] font-bold bg-emerald-50 text-emerald-800 border border-emerald-300/90">
+                      <span className="w-1.5 h-1.5 rounded-full bg-emerald-600 shrink-0" />
+                      <span>متصل بواتساب</span>
+                    </span>
+                  ) : (
+                    <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-lg text-[11px] font-bold bg-rose-50 text-rose-800 border border-rose-300/90">
+                      <span className="w-1.5 h-1.5 rounded-full bg-rose-600 shrink-0" />
+                      <span>غير متصل</span>
+                    </span>
+                  )}
+                </div>
+
+                <div className="flex items-center gap-x-4 gap-y-1 flex-wrap text-xs text-slate-600">
+                  {(() => {
+                    const displayedWaName =
+                      waStatus?.settings?.meetingName || waStatus?.connectedAccountName || '';
+                    const displayedWaPhone =
+                      waStatus?.settings?.meetingPhone || waStatus?.connectedAccountPhone || '';
+                    const displayedWaCountry = waStatus?.settings?.countryCode || '';
+
+                    return (
+                      <>
+                        <span className="font-bold">
+                          الاجتماع:{' '}
+                          {displayedWaName ? (
+                            <strong className="text-slate-900">{displayedWaName}</strong>
+                          ) : waStatus?.connected ? (
+                            <button
+                              type="button"
+                              onClick={handleOpenWaSettingsModal}
+                              className="text-indigo-700 hover:text-indigo-900 underline decoration-indigo-300 underline-offset-2 font-black cursor-pointer"
+                            >
+                              تحديد اسم الاجتماع
+                            </button>
+                          ) : (
+                            <strong className="text-slate-900">غير محدد</strong>
+                          )}
+                        </span>
+                        <span className="text-slate-300 hidden sm:inline">•</span>
+                        <span className="font-bold inline-flex items-center gap-1">
+                          <Phone className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                          <span>الرقم المربوط:</span>
+                          {displayedWaPhone ? (
+                            <strong className="font-mono tabular-nums text-slate-900" dir="ltr">
+                              {displayedWaPhone}
+                            </strong>
+                          ) : waStatus?.connected ? (
+                            <button
+                              type="button"
+                              onClick={handleOpenWaSettingsModal}
+                              className="text-emerald-700 hover:text-emerald-900 underline decoration-emerald-300 underline-offset-2 font-black cursor-pointer"
+                            >
+                              متصل — اضغط لتسجيل الرقم
+                            </button>
+                          ) : (
+                            <strong className="font-mono tabular-nums text-slate-900" dir="ltr">
+                              غير مربوط
+                            </strong>
+                          )}
+                        </span>
+                        {displayedWaCountry && (
+                          <>
+                            <span className="text-slate-300 hidden sm:inline">•</span>
+                            <span className="font-bold">
+                              رمز الدولة:{' '}
+                              <strong className="font-mono tabular-nums text-slate-800" dir="ltr">
+                                +{displayedWaCountry}
+                              </strong>
+                            </span>
+                          </>
+                        )}
+                      </>
+                    );
+                  })()}
+                </div>
+              </div>
+            </div>
+
+            <div className="flex items-center gap-2 flex-wrap shrink-0">
+              <button
+                type="button"
+                onClick={() => fetchWhatsAppStatus(true)}
+                disabled={isCheckingWaStatus}
+                className="px-3.5 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-800 border border-slate-200 font-bold text-xs flex items-center gap-1.5 transition cursor-pointer disabled:opacity-60 whitespace-nowrap"
+              >
+                <RefreshCw
+                  className={`w-3.5 h-3.5 ${isCheckingWaStatus ? 'animate-spin' : ''}`}
+                />
+                <span>{isCheckingWaStatus ? 'جاري الفحص...' : 'تحديث الحالة'}</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={handleOpenWaSettingsModal}
+                className="px-3.5 py-2 rounded-xl bg-indigo-50 hover:bg-indigo-100 text-indigo-800 border border-indigo-200 font-bold text-xs flex items-center gap-1.5 transition cursor-pointer whitespace-nowrap"
+              >
+                <Settings className="w-3.5 h-3.5" />
+                <span>إعدادات وتغيير رقم الاجتماع</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={handleOpenCreateModal}
+                className="px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs flex items-center gap-1.5 transition cursor-pointer shadow-xs whitespace-nowrap"
+              >
+                <MessageCircle className="w-3.5 h-3.5" />
+                <span>إرسال جماعي عبر واتساب</span>
+              </button>
+            </div>
+          </div>
+
+          {waServerError && (
+            <div className="p-3 rounded-2xl bg-amber-50/90 border border-amber-200 text-amber-950 text-xs font-bold flex items-start gap-2">
+              <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+              <span>{waServerError}</span>
+            </div>
+          )}
+        </div>
+      )}
+
       {/* Feedback Banner */}
       {successBanner && (
         <div className="p-4 rounded-2xl bg-emerald-50 border border-emerald-200 text-emerald-900 font-bold text-xs flex items-center justify-between animate-fadeIn shadow-xs">
           <div className="flex items-center gap-2">
-            <CheckCircle2 className="w-5 h-5 text-emerald-600" />
+            <CheckCircle2 className="w-5 h-5 text-emerald-600 shrink-0" />
             <span>{successBanner}</span>
           </div>
           <button
@@ -677,35 +1278,42 @@ export const AnnouncementsDashboard: React.FC<AnnouncementsDashboardProps> = ({
               </div>
 
               <div>
-                <div className="flex items-center justify-between mb-1">
+                <div className="flex items-center justify-between gap-2 mb-1.5 flex-wrap">
                   <label className="text-xs font-bold text-slate-700">
-                    نص الإعلان أو الرسالة:
+                    نص الإعلان أو رسالة الواتساب:
                   </label>
-                  <div className="flex items-center gap-1.5">
-                    <span className="text-[11px] text-slate-400">
-                      إدراج رمز الاسم:
+                  <button
+                    type="button"
+                    onClick={handleInsertNameAtCursor}
+                    disabled={content.includes('{name}')}
+                    className={`inline-flex items-center gap-1.5 text-[11px] font-bold px-2.5 py-1 rounded-lg border transition cursor-pointer disabled:cursor-default ${
+                      content.includes('{name}')
+                        ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                        : 'bg-blue-50 hover:bg-blue-100 text-blue-700 border-blue-200'
+                    }`}
+                    title="إدراج رمز اسم الشخص {name} في موضع المؤشر داخل الرسالة"
+                  >
+                    <UserPlus className="w-3.5 h-3.5 shrink-0" />
+                    <span>
+                      {content.includes('{name}')
+                        ? 'تم إدراج {name}'
+                        : 'إدراج اسم الشخص'}
                     </span>
-                    <button
-                      type="button"
-                      onClick={() => handleInsertPlaceholder('[الاسم الأول]')}
-                      className="text-[11px] font-mono font-bold px-2 py-0.5 rounded-lg bg-blue-50 hover:bg-blue-100 text-blue-700 border border-blue-200 transition"
-                      title="يتم استبدال هذا الرمز بالاسم الأول للمخدوم تلقائياً"
-                    >
-                      + [الاسم الأول]
-                    </button>
-                  </div>
+                    <span className="font-mono text-[10px] opacity-80">{'{name}'}</span>
+                  </button>
                 </div>
                 <textarea
+                  ref={contentTextareaRef}
                   rows={3}
                   required
                   value={content}
                   onChange={(e) => setContent(e.target.value)}
-                  placeholder="اكتب نص الإعلان هنا..."
+                  placeholder="اكتب نص الإعلان أو الرسالة هنا..."
                   className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm leading-relaxed focus:outline-hidden focus:border-blue-500 focus:ring-1 focus:ring-blue-500"
                 />
-                <p className="text-[11px] text-slate-400 mt-1">
-                  💡 تلميح: عند كتابة <strong>[الاسم الأول]</strong> أو{' '}
-                  <strong>فلان</strong> سيتم استبدالها تلقائياً بالاسم الأول لكل مخدوم في حسابه ورسالته.
+                <p className="text-[11px] text-slate-500 mt-1">
+                  يتم استبدال <strong className="font-mono text-slate-700">{'{name}'}</strong> أو{' '}
+                  <strong>[الاسم الأول]</strong> تلقائياً باسم كل شخص في الموقع وعند الإرسال إلى خادم الواتساب المحلي.
                 </p>
               </div>
 
@@ -769,11 +1377,11 @@ export const AnnouncementsDashboard: React.FC<AnnouncementsDashboardProps> = ({
               </div>
 
               {/* Target Audience */}
-              <div>
-                <label className="text-xs font-bold text-slate-700 block mb-1.5">
-                  الفئة المستهدفة بالإعلان:
+              <div className="space-y-3">
+                <label className="text-xs font-bold text-slate-700 block">
+                  الفئة المستهدفة بالإعلان أو رسالة الواتساب:
                 </label>
-                <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2">
+                <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
                   <button
                     type="button"
                     onClick={() => setTargetAudience('all')}
@@ -785,8 +1393,7 @@ export const AnnouncementsDashboard: React.FC<AnnouncementsDashboardProps> = ({
                   >
                     <span>كافة المخدومين</span>
                     <span className="block text-[10px] font-mono mt-0.5 opacity-75">
-                      ({registrants.filter((r) => r.status === 'active').length}{' '}
-                      عضو)
+                      ({activeRegistrants.length} عضو)
                     </span>
                   </button>
 
@@ -849,17 +1456,197 @@ export const AnnouncementsDashboard: React.FC<AnnouncementsDashboardProps> = ({
                       ({attendedMembersToday.length} حاضر)
                     </span>
                   </button>
+
+                  <button
+                    type="button"
+                    onClick={() => setTargetAudience('specific_person')}
+                    className={`p-2.5 rounded-xl border text-center transition ${
+                      targetAudience === 'specific_person'
+                        ? 'border-violet-600 bg-violet-50 text-violet-900 font-black ring-2 ring-violet-300'
+                        : 'border-slate-200 hover:bg-slate-50 text-slate-600 font-bold'
+                    } text-xs cursor-pointer`}
+                  >
+                    <span>شخص محدد في الموقع 👤</span>
+                    <span className="block text-[10px] mt-0.5 opacity-80 truncate px-1">
+                      {selectedTargetMember ? selectedTargetMember.fullName : '(اختر شخصاً)'}
+                    </span>
+                  </button>
                 </div>
+
+                {/* Specific Person / Member Searchable Picker */}
+                {targetAudience === 'specific_person' && (
+                  <div className="p-3.5 rounded-2xl bg-violet-50/60 border border-violet-200 space-y-2.5">
+                    <div className="flex items-center justify-between gap-2 flex-wrap">
+                      <span className="text-xs font-black text-violet-950 flex items-center gap-1.5">
+                        <User className="w-4 h-4 text-violet-600 shrink-0" />
+                        <span>اختر المخدوم أو الشخص المستهدف بالإعلان (يصل له وحده فقط):</span>
+                      </span>
+                      <span className="text-[11px] font-bold text-violet-700">
+                        {filteredSelectablePeople.length} شخص متاح
+                      </span>
+                    </div>
+
+                    {selectedTargetMember && (
+                      <div className="p-2.5 rounded-xl bg-white border-2 border-violet-500 flex items-center justify-between gap-2 shadow-2xs">
+                        <div className="flex items-center gap-2.5 min-w-0">
+                          <div className="w-9 h-9 rounded-xl bg-violet-100 text-violet-800 font-black text-xs flex items-center justify-center shrink-0 overflow-hidden border border-violet-200">
+                            {selectedTargetMember.photoUrl ? (
+                              <img
+                                src={selectedTargetMember.photoUrl}
+                                alt={selectedTargetMember.fullName}
+                                className="w-full h-full object-cover"
+                              />
+                            ) : (
+                              selectedTargetMember.fullName.charAt(0)
+                            )}
+                          </div>
+                          <div className="min-w-0">
+                            <div className="text-xs font-black text-slate-900 truncate flex items-center gap-1.5 flex-wrap">
+                              <span>{selectedTargetMember.fullName}</span>
+                              <span className="text-[10px] px-1.5 py-0.5 rounded-md bg-violet-50 text-violet-800 border border-violet-200 font-bold">
+                                {getRoleLabel(selectedTargetMember.role)}
+                              </span>
+                            </div>
+                            <div className="text-[11px] text-slate-500 font-mono flex items-center gap-2 mt-0.5 flex-wrap">
+                              {selectedTargetMember.uniqueCode && (
+                                <span>#{selectedTargetMember.uniqueCode}</span>
+                              )}
+                              {selectedTargetMember.whatsapp || selectedTargetMember.phone ? (
+                                <span className="text-emerald-700 font-bold" dir="ltr">
+                                  {selectedTargetMember.whatsapp || selectedTargetMember.phone}
+                                </span>
+                              ) : (
+                                <span className="text-amber-700 font-sans font-bold">
+                                  لا يوجد رقم هاتف مسجل للواتساب
+                                </span>
+                              )}
+                            </div>
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => setSelectedTargetUserId('')}
+                          className="px-2.5 py-1 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 text-[11px] font-bold shrink-0 cursor-pointer"
+                        >
+                          تغيير
+                        </button>
+                      </div>
+                    )}
+
+                    <div className="relative">
+                      <Search className="w-4 h-4 text-slate-400 absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                      <input
+                        type="text"
+                        value={targetPersonSearch}
+                        onChange={(e) => setTargetPersonSearch(e.target.value)}
+                        placeholder="ابحث بالاسم أو الكود أو رقم الهاتف لاختيار الشخص..."
+                        className="w-full pr-9 pl-8 py-2 rounded-xl border border-violet-200 bg-white text-xs font-bold text-slate-800 focus:outline-hidden focus:border-violet-500 focus:ring-1 focus:ring-violet-500"
+                      />
+                      {targetPersonSearch && (
+                        <button
+                          type="button"
+                          onClick={() => setTargetPersonSearch('')}
+                          className="absolute left-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700 cursor-pointer"
+                        >
+                          <X className="w-3.5 h-3.5" />
+                        </button>
+                      )}
+                    </div>
+
+                    <div className="max-h-48 overflow-y-auto space-y-1.5 pr-0.5">
+                      {filteredSelectablePeople.length === 0 ? (
+                        <div className="text-center py-4 text-xs font-bold text-slate-400 bg-white/70 rounded-xl border border-slate-200/70">
+                          لا يوجد شخص مطابق للبحث الحالي.
+                        </div>
+                      ) : (
+                        filteredSelectablePeople.map((person) => {
+                          const isSelected = person.id === selectedTargetUserId;
+                          const phoneVal = (person.whatsapp || person.phone || '').trim();
+                          const hasPhone = phoneVal.replace(/\D/g, '').length >= 7;
+                          return (
+                            <button
+                              key={person.id}
+                              type="button"
+                              onClick={() => setSelectedTargetUserId(person.id)}
+                              className={`w-full p-2 rounded-xl border text-right flex items-center justify-between gap-2 transition cursor-pointer ${
+                                isSelected
+                                  ? 'bg-violet-100/80 border-violet-500 ring-1 ring-violet-400'
+                                  : 'bg-white hover:bg-violet-50/70 border-slate-200'
+                              }`}
+                            >
+                              <div className="flex items-center gap-2 min-w-0">
+                                <div className="w-7 h-7 rounded-lg bg-slate-100 text-slate-700 font-black text-[11px] flex items-center justify-center shrink-0 overflow-hidden border border-slate-200">
+                                  {person.photoUrl ? (
+                                    <img
+                                      src={person.photoUrl}
+                                      alt={person.fullName}
+                                      className="w-full h-full object-cover"
+                                    />
+                                  ) : (
+                                    person.fullName.charAt(0)
+                                  )}
+                                </div>
+                                <div className="min-w-0">
+                                  <span className="text-xs font-black text-slate-900 block truncate">
+                                    {person.fullName}
+                                  </span>
+                                  <span className="text-[10px] font-bold text-slate-500 block">
+                                    {getRoleLabel(person.role)}
+                                    {person.uniqueCode ? ` • #${person.uniqueCode}` : ''}
+                                  </span>
+                                </div>
+                              </div>
+
+                              <div className="flex items-center gap-1.5 shrink-0">
+                                {hasPhone ? (
+                                  <span
+                                    className="text-[10px] font-mono font-bold text-emerald-800 bg-emerald-50 border border-emerald-200 px-1.5 py-0.5 rounded-md"
+                                    dir="ltr"
+                                  >
+                                    {phoneVal}
+                                  </span>
+                                ) : (
+                                  <span className="text-[10px] font-bold text-amber-700 bg-amber-50 border border-amber-200 px-1.5 py-0.5 rounded-md">
+                                    بدون رقم
+                                  </span>
+                                )}
+                                {isSelected && (
+                                  <CheckCircle2 className="w-4 h-4 text-violet-600 shrink-0" />
+                                )}
+                              </div>
+                            </button>
+                          );
+                        })
+                      )}
+                    </div>
+                  </div>
+                )}
               </div>
 
-              {/* Live Preview */}
-              <div className="p-4 rounded-2xl bg-slate-50 border border-slate-200 space-y-2">
-                <div className="flex items-center justify-between text-xs font-bold text-slate-500">
-                  <span className="flex items-center gap-1">
-                    <Eye className="w-3.5 h-3.5 text-blue-600" />
-                    <span>معاينة حية كما ستظهر في حساب المخدوم (مثال: {previewSampleMember.fullName.split(' ')[0]}):</span>
+              {/* Live Preview (uses the FIRST real person in the selected target audience) */}
+              <div className="p-4 rounded-2xl bg-slate-50 border border-slate-200 space-y-3">
+                <div className="flex items-center justify-between gap-2 flex-wrap text-xs font-bold text-slate-600">
+                  <span className="flex items-center gap-1.5">
+                    <Eye className="w-3.5 h-3.5 text-blue-600 shrink-0" />
+                    <span>
+                      {targetAudience === 'specific_person'
+                        ? 'معاينة حية للشخص المختار:'
+                        : 'معاينة حية بأول شخص في الفئة المختارة:'}{' '}
+                      <strong className="text-slate-900">
+                        {targetMembersList.length > 0
+                          ? previewSampleMember.fullName
+                          : targetAudience === 'specific_person'
+                          ? 'لم يتم اختيار الشخص بعد'
+                          : 'لا يوجد أعضاء في هذه الفئة حالياً'}
+                      </strong>
+                    </span>
+                  </span>
+                  <span className="text-[11px] font-mono tabular-nums text-emerald-800 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded-lg">
+                    جاهز للواتساب: {targetWhatsAppUsers.length} من {targetCount}
                   </span>
                 </div>
+
+                {/* In-app announcement preview */}
                 <div className="bg-white rounded-2xl p-3.5 border border-blue-200/80 shadow-2xs space-y-2">
                   <div className="flex items-center justify-between">
                     <div className="flex items-center gap-2">
@@ -871,7 +1658,7 @@ export const AnnouncementsDashboard: React.FC<AnnouncementsDashboardProps> = ({
                       </span>
                     </div>
                   </div>
-                  <p className="text-xs sm:text-sm text-slate-800 font-semibold leading-relaxed">
+                  <p className="text-xs sm:text-sm text-slate-800 font-semibold leading-relaxed whitespace-pre-wrap">
                     {previewFormattedText}
                   </p>
                   <div className="pt-2 border-t border-slate-100 flex items-center gap-1.5 flex-wrap">
@@ -888,22 +1675,357 @@ export const AnnouncementsDashboard: React.FC<AnnouncementsDashboardProps> = ({
                     ))}
                   </div>
                 </div>
+
+                {/* WhatsApp message preview */}
+                <div className="bg-emerald-50/70 rounded-2xl p-3.5 border border-emerald-200/90 space-y-1.5">
+                  <div className="flex items-center justify-between gap-2 text-[11px] font-bold text-emerald-900">
+                    <span className="inline-flex items-center gap-1.5">
+                      <MessageCircle className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                      <span>معاينة رسالة الواتساب (تصل لـ {previewSampleMember.fullName}):</span>
+                    </span>
+                    {waStatus?.connected ? (
+                      <span className="text-emerald-700 font-bold">
+                        {waStatus.isSending ? 'جاري الإرسال حالياً...' : 'خادم الواتساب متصل'}
+                      </span>
+                    ) : (
+                      <span className="text-rose-700 font-bold">خادم الواتساب غير متصل</span>
+                    )}
+                  </div>
+                  <p className="text-xs sm:text-sm text-emerald-950 font-semibold leading-relaxed whitespace-pre-wrap bg-white/80 rounded-xl p-2.5 border border-emerald-200/70">
+                    {previewWhatsAppText || '—'}
+                  </p>
+                </div>
               </div>
 
-              <div className="flex gap-2.5 pt-2">
+              {/* WhatsApp Bulk Send Feedback (Success or Error) */}
+              {waSendFeedback && (
+                <div
+                  className={`p-3.5 rounded-2xl border text-xs font-bold flex items-start gap-2.5 ${
+                    waSendFeedback.type === 'success'
+                      ? 'bg-emerald-50 border-emerald-300 text-emerald-900'
+                      : 'bg-rose-50 border-rose-300 text-rose-900'
+                  }`}
+                >
+                  {waSendFeedback.type === 'success' ? (
+                    <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
+                  ) : (
+                    <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+                  )}
+                  <span className="leading-relaxed">{waSendFeedback.message}</span>
+                </div>
+              )}
+
+              {/* Disabled reason hint for WhatsApp button */}
+              {(() => {
+                const waDisabledReason =
+                  targetAudience === 'specific_person' && !selectedTargetMember
+                    ? 'يرجى اختيار المخدوم أو الشخص المستهدف من القائمة أعلاه أولاً.'
+                    : !waStatus?.connected
+                    ? 'زر الإرسال للواتساب معطّل لأن خادم الواتساب المحلي غير متصل — شغّل الخادم على جهاز اللابتوب ثم اضغط تحديث الحالة.'
+                    : waStatus.isSending || isSendingWhatsApp
+                    ? 'توجد عملية إرسال واتساب جارية حالياً في الخلفية، يرجى الانتظار حتى انتهائها.'
+                    : targetWhatsAppUsers.length === 0
+                    ? targetAudience === 'specific_person'
+                      ? 'الشخص المختار لا يملك رقم هاتف/واتساب مسجل في ملفه الشخصي.'
+                      : 'لا يوجد أشخاص بأرقام هواتف صالحة في الفئة المستهدفة المختارة.'
+                    : !content.trim()
+                    ? 'يرجى كتابة نص الرسالة أولاً.'
+                    : null;
+                return waDisabledReason ? (
+                  <p className="text-[11px] font-bold text-amber-800 bg-amber-50 border border-amber-200 rounded-xl px-3 py-2 flex items-center gap-1.5">
+                    <AlertTriangle className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+                    <span>{waDisabledReason}</span>
+                  </p>
+                ) : null;
+              })()}
+
+              <div className="flex flex-col sm:flex-row gap-2.5 pt-2">
                 <button
                   type="button"
                   onClick={() => setIsCreateModalOpen(false)}
-                  className="flex-1 py-3 rounded-2xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold transition"
+                  className="sm:flex-1 py-3 px-4 rounded-2xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold transition cursor-pointer"
                 >
-                  إلغاء التراجع
+                  إغلاق
+                </button>
+                <button
+                  type="button"
+                  onClick={handleSendWhatsAppBulk}
+                  disabled={
+                    !waStatus?.connected ||
+                    waStatus.isSending ||
+                    isSendingWhatsApp ||
+                    targetWhatsAppUsers.length === 0 ||
+                    !content.trim()
+                  }
+                  className="sm:flex-[1.6] py-3 px-4 rounded-2xl bg-emerald-600 hover:bg-emerald-700 disabled:bg-slate-300 disabled:text-slate-500 disabled:cursor-not-allowed text-white font-black text-xs shadow-md transition flex items-center justify-center gap-2 cursor-pointer"
+                >
+                  {isSendingWhatsApp || waStatus?.isSending ? (
+                    <Loader2 className="w-4 h-4 animate-spin shrink-0" />
+                  ) : (
+                    <MessageCircle className="w-4 h-4 shrink-0" />
+                  )}
+                  <span>
+                    {isSendingWhatsApp
+                      ? 'جاري بدء الإرسال...'
+                      : waStatus?.isSending
+                      ? 'جاري الإرسال عبر واتساب...'
+                      : targetAudience === 'specific_person' && selectedTargetMember
+                      ? `إرسال واتساب لـ ${selectedTargetMember.fullName.split(/\s+/)[0]} فقط`
+                      : `إرسال إلى واتساب (${targetWhatsAppUsers.length} شخص)`}
+                  </span>
                 </button>
                 <button
                   type="submit"
-                  className="flex-2 py-3 rounded-2xl bg-gradient-to-r from-blue-600 to-cyan-600 hover:from-blue-700 hover:to-cyan-700 text-white font-black text-xs shadow-md transition flex items-center justify-center gap-2 cursor-pointer"
+                  disabled={targetAudience === 'specific_person' && !selectedTargetMember}
+                  className="sm:flex-[1.6] py-3 px-4 rounded-2xl bg-gradient-to-r from-blue-600 to-cyan-600 hover:from-blue-700 hover:to-cyan-700 disabled:from-slate-300 disabled:to-slate-300 disabled:text-slate-500 disabled:cursor-not-allowed text-white font-black text-xs shadow-md transition flex items-center justify-center gap-2 cursor-pointer"
                 >
-                  <Send className="w-4 h-4" />
-                  <span>نشر الإعلان الآن ({targetCount} مخدوم) 🚀</span>
+                  <Send className="w-4 h-4 shrink-0" />
+                  <span>
+                    {targetAudience === 'specific_person' && selectedTargetMember
+                      ? `نشر الإعلان لـ ${selectedTargetMember.fullName.split(/\s+/)[0]} فقط 🚀`
+                      : `نشر الإعلان بالموقع (${targetCount} مخدوم) 🚀`}
+                  </span>
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* WhatsApp Meeting Settings & Change Number Modal */}
+      {isWaSettingsModalOpen && (
+        <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-3 sm:p-4 animate-fadeIn overflow-y-auto">
+          <div className="bg-white rounded-3xl max-w-lg w-full p-5 sm:p-6 shadow-2xl border border-slate-200 my-auto space-y-5 max-h-[92vh] overflow-y-auto text-right">
+            <div className="flex items-center justify-between pb-3 border-b border-slate-100">
+              <div className="flex items-center gap-3">
+                <div className="w-10 h-10 rounded-2xl bg-emerald-50 text-emerald-700 border border-emerald-200 flex items-center justify-center shrink-0">
+                  <Settings className="w-5 h-5" />
+                </div>
+                <div>
+                  <h3 className="text-base font-black text-slate-900">
+                    إعدادات وتغيير رقم هاتف الاجتماع
+                  </h3>
+                  <p className="text-[11px] text-slate-500 font-medium">
+                    تحديث بيانات بطاقة جهة الاتصال أو ربط رقم واتساب جديد بالخادم المحلي
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setIsWaSettingsModalOpen(false)}
+                className="p-2 rounded-xl hover:bg-slate-100 text-slate-400 hover:text-slate-700 transition cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <form onSubmit={handleSaveWaSettings} className="space-y-4 text-xs">
+              <div className="space-y-3">
+                <div>
+                  <label className="block font-bold text-slate-700 mb-1">
+                    اسم الاجتماع (يظهر في بطاقة جهة الاتصال):
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    value={waMeetingName}
+                    onChange={(e) => setWaMeetingName(e.target.value)}
+                    placeholder="مثال: اجتماع شباب الثلاثة فتية"
+                    className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-xs font-bold text-slate-900 focus:outline-hidden focus:border-emerald-500 focus:ring-1 focus:ring-emerald-500"
+                  />
+                </div>
+
+                {/* Step 1: Select Country Code (Sudan +249 or Egypt +20) */}
+                <div>
+                  <label className="block font-bold text-slate-700 mb-1.5">
+                    1. اختر رمز الدولة (مصر أو السودان):
+                  </label>
+                  <div className="grid grid-cols-2 gap-2.5">
+                    {WA_COUNTRY_OPTIONS.map((country) => {
+                      const isSelected = waCountryCode === country.code;
+                      return (
+                        <button
+                          key={country.code}
+                          type="button"
+                          onClick={() => setWaCountryCode(country.code)}
+                          className={`p-3 rounded-xl border-2 text-right transition flex items-center justify-between gap-2 cursor-pointer ${
+                            isSelected
+                              ? 'border-emerald-600 bg-emerald-50 text-emerald-950 shadow-2xs ring-2 ring-emerald-500/20'
+                              : 'border-slate-200 bg-white hover:bg-slate-50 text-slate-700'
+                          }`}
+                        >
+                          <div className="flex items-center gap-2 min-w-0">
+                            <span className="text-lg leading-none shrink-0">{country.flag}</span>
+                            <div className="min-w-0">
+                              <span className="block text-xs font-black truncate">
+                                {country.name}
+                              </span>
+                              <span
+                                className="block text-[11px] font-mono font-bold text-emerald-700"
+                                dir="ltr"
+                              >
+                                +{country.code}
+                              </span>
+                            </div>
+                          </div>
+                          {isSelected && (
+                            <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+                          )}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {/* Step 2: Enter Phone Number with selected country prefix */}
+                <div>
+                  <label className="block font-bold text-slate-700 mb-1">
+                    2. رقم هاتف الاجتماع:
+                  </label>
+                  <div
+                    className="flex items-stretch rounded-xl border border-slate-300 overflow-hidden focus-within:border-emerald-500 focus-within:ring-1 focus-within:ring-emerald-500 bg-white"
+                    dir="ltr"
+                  >
+                    <span className="px-3.5 py-2.5 bg-slate-100 border-r border-slate-300 text-xs font-mono font-black text-emerald-800 flex items-center gap-1.5 shrink-0 select-none">
+                      <span>{waCountryCode === '20' ? '🇪🇬' : '🇸🇩'}</span>
+                      <span>+{waCountryCode}</span>
+                    </span>
+                    <input
+                      type="tel"
+                      required
+                      dir="ltr"
+                      value={waMeetingPhone}
+                      onChange={(e) => {
+                        const raw = e.target.value.replace(/[^\d+]/g, '');
+                        const cleaned = raw.replace(/\D/g, '');
+                        if (cleaned.startsWith('249') && cleaned.length >= 11) {
+                          setWaCountryCode('249');
+                          setWaMeetingPhone(cleaned.slice(3));
+                        } else if (cleaned.startsWith('20') && cleaned.length >= 11) {
+                          setWaCountryCode('20');
+                          setWaMeetingPhone(cleaned.slice(2));
+                        } else {
+                          setWaMeetingPhone(cleaned);
+                        }
+                      }}
+                      placeholder={waCountryCode === '20' ? '1012345678' : '912345678'}
+                      className="flex-1 min-w-0 px-3.5 py-2.5 text-xs font-mono font-bold text-slate-900 text-left focus:outline-hidden bg-white"
+                    />
+                  </div>
+                  <div className="mt-1.5 flex items-center justify-between gap-2 flex-wrap text-[11px] text-slate-500">
+                    <span>
+                      اكتب الرقم مباشرة بعد اختيار الدولة (سيتم إضافة الرمز تلقائياً).
+                    </span>
+                    {fullFormattedWaPhone && (
+                      <span className="font-bold text-emerald-800 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded-lg font-mono" dir="ltr">
+                        +{fullFormattedWaPhone}
+                      </span>
+                    )}
+                  </div>
+                </div>
+              </div>
+
+              <button
+                type="submit"
+                disabled={
+                  isSavingWaSettings ||
+                  isChangingWaNumber ||
+                  !waMeetingName.trim() ||
+                  fullFormattedWaPhone.length < 10
+                }
+                className="w-full py-2.5 px-4 rounded-xl bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white font-black text-xs transition flex items-center justify-center gap-2 cursor-pointer shadow-xs"
+              >
+                {isSavingWaSettings ? (
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                ) : (
+                  <Save className="w-4 h-4" />
+                )}
+                <span>
+                  {isSavingWaSettings
+                    ? 'جاري حفظ التعديلات...'
+                    : 'حفظ التعديلات (دون فصل الجلسة الحالية)'}
+                </span>
+              </button>
+
+              {/* Separate Section: Change Linked WhatsApp Number */}
+              <div className="pt-4 border-t border-slate-200 space-y-3">
+                <div className="p-3.5 rounded-2xl bg-amber-50/70 border border-amber-200 space-y-2.5">
+                  <div className="flex items-start gap-2">
+                    <QrCode className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
+                    <div>
+                      <h4 className="text-xs font-black text-amber-950">
+                        تغيير رقم الواتساب المربوط بالاجتماع
+                      </h4>
+                      <p className="text-[11px] text-amber-900/90 mt-0.5 leading-relaxed">
+                        يقوم بفصل جلسة الواتساب القديمة، وحفظ الرقم الجديد أعلاه لبطاقة جهة الاتصال، وتوليد رمز ربط (QR Code) جديد في نافذة الخادم على جهاز اللابتوب.
+                      </p>
+                    </div>
+                  </div>
+
+                  <label className="flex items-center gap-2 p-2.5 rounded-xl bg-white border border-amber-200/80 cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      checked={waResetContactsOnChange}
+                      onChange={(e) => setWaResetContactsOnChange(e.target.checked)}
+                      className="w-4 h-4 accent-amber-600 rounded"
+                    />
+                    <span className="text-xs font-bold text-slate-800">
+                      إعادة إرسال بطاقة جهة الاتصال للجميع بعد تغيير الرقم
+                    </span>
+                  </label>
+
+                  <button
+                    type="button"
+                    onClick={handleChangeWaNumber}
+                    disabled={
+                      isChangingWaNumber ||
+                      isSavingWaSettings ||
+                      fullFormattedWaPhone.length < 10
+                    }
+                    className="w-full py-2.5 px-4 rounded-xl bg-amber-600 hover:bg-amber-700 disabled:opacity-50 text-white font-black text-xs transition flex items-center justify-center gap-2 cursor-pointer shadow-xs"
+                  >
+                    {isChangingWaNumber ? (
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                    ) : (
+                      <Phone className="w-4 h-4" />
+                    )}
+                    <span>
+                      {isChangingWaNumber
+                        ? 'جاري فصل الجلسة وتحديث الرقم...'
+                        : 'تغيير رقم الواتساب المربوط'}
+                    </span>
+                  </button>
+                </div>
+              </div>
+
+              {waSettingsFeedback && (
+                <div
+                  className={`p-3.5 rounded-2xl border text-xs font-bold flex items-start gap-2.5 ${
+                    waSettingsFeedback.type === 'success'
+                      ? 'bg-emerald-50 border-emerald-300 text-emerald-900'
+                      : waSettingsFeedback.type === 'qr_prompt'
+                      ? 'bg-blue-50 border-blue-300 text-blue-950'
+                      : 'bg-rose-50 border-rose-300 text-rose-900'
+                  }`}
+                >
+                  {waSettingsFeedback.type === 'success' ? (
+                    <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
+                  ) : waSettingsFeedback.type === 'qr_prompt' ? (
+                    <QrCode className="w-4 h-4 text-blue-600 shrink-0 mt-0.5" />
+                  ) : (
+                    <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+                  )}
+                  <span className="leading-relaxed">{waSettingsFeedback.message}</span>
+                </div>
+              )}
+
+              <div className="pt-2 border-t border-slate-100 flex justify-end">
+                <button
+                  type="button"
+                  onClick={() => setIsWaSettingsModalOpen(false)}
+                  className="px-4 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold transition cursor-pointer"
+                >
+                  إغلاق
                 </button>
               </div>
             </form>
@@ -1039,6 +2161,8 @@ export const AnnouncementsDashboard: React.FC<AnnouncementsDashboardProps> = ({
                             ? 'bg-indigo-50 text-indigo-800 border-indigo-200'
                             : ann.targetAudience === 'females_only'
                             ? 'bg-pink-50 text-pink-800 border-pink-200'
+                            : ann.targetAudience === 'specific_person'
+                            ? 'bg-violet-50 text-violet-900 border-violet-200'
                             : 'bg-blue-50 text-blue-800 border-blue-200'
                         }`}
                       >
@@ -1050,6 +2174,12 @@ export const AnnouncementsDashboard: React.FC<AnnouncementsDashboardProps> = ({
                           ? '👦 الشباب الذكور فقط'
                           : ann.targetAudience === 'females_only'
                           ? '👧 الشابات الإناث فقط'
+                          : ann.targetAudience === 'specific_person'
+                          ? `👤 خاص بـ: ${
+                              ann.targetMemberName ||
+                              registrants.find((r) => r.id === ann.targetUserId)?.fullName ||
+                              'شخص محدد'
+                            }`
                           : '👥 كافة المخدومين'}
                       </span>
 

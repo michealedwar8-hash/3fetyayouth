@@ -524,6 +524,7 @@ export async function hydrateAnnouncementsFromCloud(force = false) {
             senderName: obj.senderName || obj.authorName || obj.a || 'إدارة الاجتماع',
             targetAudience: obj.targetAudience || 'all',
             targetUserId: obj.targetUserId || undefined,
+            targetMemberName: obj.targetMemberName || undefined,
             targetServantName: obj.targetServantName || undefined,
             isVisitationTaskAlert: Boolean(obj.isVisitationTaskAlert),
             targetDate: obj.targetDate || undefined,
@@ -588,6 +589,7 @@ export async function saveAnnouncementToCloud(announcement) {
     senderName: String(announcement.senderName || announcement.authorName || 'إدارة الاجتماع'),
     targetAudience: announcement.targetAudience || 'all',
     targetUserId: announcement.targetUserId || undefined,
+    targetMemberName: announcement.targetMemberName || undefined,
     targetServantName: announcement.targetServantName || undefined,
     isVisitationTaskAlert: Boolean(announcement.isVisitationTaskAlert),
     targetDate: announcement.targetDate || new Date().toISOString().split('T')[0],
@@ -611,6 +613,9 @@ export async function saveAnnouncementToCloud(announcement) {
         senderRole: cleanItem.senderRole,
         senderName: cleanItem.senderName,
         targetAudience: cleanItem.targetAudience,
+        targetUserId: cleanItem.targetUserId,
+        targetMemberName: cleanItem.targetMemberName,
+        targetServantName: cleanItem.targetServantName,
         isVisitationTaskAlert: cleanItem.isVisitationTaskAlert,
         targetDate: cleanItem.targetDate,
         pinned: cleanItem.pinned,
@@ -635,6 +640,9 @@ export async function saveAnnouncementToCloud(announcement) {
           senderRole: a.senderRole,
           senderName: a.senderName,
           targetAudience: a.targetAudience,
+          targetUserId: a.targetUserId,
+          targetMemberName: a.targetMemberName,
+          targetServantName: a.targetServantName,
           isVisitationTaskAlert: a.isVisitationTaskAlert,
           targetDate: a.targetDate,
           pinned: a.pinned,
@@ -759,6 +767,7 @@ export async function broadcastWebPushNotification(opts = {}) {
     targetRole = 'all',
     targetMemberIds = null,
     targetUserId = null,
+    targetMemberName = null,
     targetServantName = null,
     imageUrl = null,
   } = opts || {};
@@ -782,6 +791,16 @@ export async function broadcastWebPushNotification(opts = {}) {
       if (s.role === 'community_owner') return false;
       if (targetUserId && s.memberId === targetUserId) return true;
       if (targetServantName && s.fullName && (norm(s.fullName) === norm(targetServantName) || norm(s.fullName).includes(norm(targetServantName)))) {
+        return true;
+      }
+      if (targetIdSet && s.memberId && targetIdSet.has(s.memberId)) return true;
+      return false;
+    }
+
+    if (targetAudience === 'specific_person') {
+      if (targetUserId && s.memberId === targetUserId) return true;
+      const targetName = targetMemberName || targetServantName;
+      if (targetName && s.fullName && norm(s.fullName) === norm(targetName)) {
         return true;
       }
       if (targetIdSet && s.memberId && targetIdSet.has(s.memberId)) return true;
@@ -923,6 +942,7 @@ export default async function handler(req, res) {
             tag: `three-youths-ann-${body.announcement.id}`,
             targetAudience: body.announcement.targetAudience || 'all',
             targetUserId: body.announcement.targetUserId || null,
+            targetMemberName: body.announcement.targetMemberName || null,
             targetServantName: body.announcement.targetServantName || null,
             data: {
               type: 'announcement',
@@ -975,6 +995,7 @@ export default async function handler(req, res) {
         targetRole: body.targetRole || 'all',
         targetMemberIds: body.targetMemberIds || null,
         targetUserId: body.targetUserId || null,
+        targetMemberName: body.targetMemberName || null,
         targetServantName: body.targetServantName || null,
         imageUrl: body.imageUrl || null,
       });

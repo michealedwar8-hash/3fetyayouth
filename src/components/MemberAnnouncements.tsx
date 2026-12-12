@@ -394,6 +394,11 @@ export const MemberAnnouncements: React.FC<MemberAnnouncementsProps> = ({
                         <span className="text-xs font-black text-blue-900 bg-blue-100/90 px-2 py-0.5 rounded-md border border-blue-200/80">
                           الاعلانات
                         </span>
+                        {announcement.targetAudience === 'specific_person' && (
+                          <span className="text-[11px] font-black text-violet-900 bg-violet-100/90 px-2 py-0.5 rounded-md border border-violet-200">
+                            رسالة خاصة لك
+                          </span>
+                        )}
                         <span className="text-xs sm:text-sm font-black text-slate-900">
                           {announcement.senderName || 'اجتماع الثلاثة فتية للشباب السوداني'}
                         </span>

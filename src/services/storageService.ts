@@ -4288,6 +4288,7 @@ function startServerSSE(): void {
                 ...incoming,
                 imageUrl: incoming.imageUrl || existing.imageUrl,
                 targetUserId: incoming.targetUserId || existing.targetUserId,
+                targetMemberName: incoming.targetMemberName || existing.targetMemberName,
                 targetServantName: incoming.targetServantName || existing.targetServantName,
                 isVisitationTaskAlert: incoming.isVisitationTaskAlert ?? existing.isVisitationTaskAlert,
                 senderPhotoUrl: (incoming.senderRole || existing.senderRole) === 'priest' ? (incoming.senderPhotoUrl || existing.senderPhotoUrl) : undefined,
@@ -6542,6 +6543,7 @@ export const storageService = {
                   ...sa,
                   imageUrl: sa.imageUrl || existing?.imageUrl,
                   targetUserId: sa.targetUserId || existing?.targetUserId,
+                  targetMemberName: sa.targetMemberName || existing?.targetMemberName,
                   targetServantName: sa.targetServantName || existing?.targetServantName,
                   isVisitationTaskAlert: sa.isVisitationTaskAlert ?? existing?.isVisitationTaskAlert,
                   senderPhotoUrl: sa.senderRole === 'priest' ? (sa.senderPhotoUrl || existing?.senderPhotoUrl) : undefined,
@@ -7394,6 +7396,7 @@ export const storageService = {
                   ...sa,
                   imageUrl: sa.imageUrl || existing?.imageUrl,
                   targetUserId: sa.targetUserId || existing?.targetUserId,
+                  targetMemberName: sa.targetMemberName || existing?.targetMemberName,
                   targetServantName: sa.targetServantName || existing?.targetServantName,
                   isVisitationTaskAlert: sa.isVisitationTaskAlert ?? existing?.isVisitationTaskAlert,
                   senderPhotoUrl: sa.senderRole === 'priest' ? sa.senderPhotoUrl : undefined,
@@ -13055,6 +13058,19 @@ export const storageService = {
       return isOwner;
     }
 
+    // 2b. Specific Person Announcement: Strictly ONLY for the chosen person/member
+    if (ann.targetAudience === 'specific_person') {
+      if (!effectiveId && !effectiveName) return false;
+      const targetName = (ann.targetMemberName || ann.targetServantName || '').trim();
+      return Boolean(
+        (ann.targetUserId && effectiveId && ann.targetUserId === effectiveId) ||
+        (targetName && effectiveName && (
+          effectiveName === targetName ||
+          normalizeArabicNameForComparison(effectiveName) === normalizeArabicNameForComparison(targetName)
+        ))
+      );
+    }
+
     // 3. If no member profile is resolved yet, only allow 'all'
     if (!member) {
       return !ann.targetAudience || ann.targetAudience === 'all';
@@ -13523,6 +13539,7 @@ export const storageService = {
       const isPublicYouthAnnouncement =
         !ann.isVisitationTaskAlert &&
         ann.targetAudience !== 'servant_personal' &&
+        ann.targetAudience !== 'specific_person' &&
         ann.targetAudience !== 'community_owner_only' &&
         !ann.title?.startsWith('🔄 تحديث بيانات:');
 
