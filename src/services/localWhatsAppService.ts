@@ -30,6 +30,7 @@ export interface LocalWhatsAppBulkPayload {
   imageBase64?: string;
   imageMimeType?: string;
   imageFilename?: string;
+  compressImageForBudget?: (maxDataUrlChars: number) => Promise<string>;
 }
 
 export interface LocalWhatsAppChangeNumberPayload {
@@ -41,6 +42,7 @@ export interface LocalWhatsAppChangeNumberPayload {
 
 export interface LocalWhatsAppResult<T = unknown> {
   ok: boolean;
+  status?: number;
   unreachable?: boolean;
   error?: string;
   data?: T;
@@ -188,10 +190,10 @@ async function fetchFromBase<T>(
         (parsed && typeof parsed.error === 'string' && parsed.error) ||
         (parsed && typeof parsed.message === 'string' && parsed.message) ||
         `فشل الطلب من خادم الواتساب المحلي (رمز الخطأ: ${res.status}).`;
-      return { ok: false, unreachable: false, error: serverErr, data: parsed as T };
+      return { ok: false, status: res.status, unreachable: false, error: serverErr, data: parsed as T };
     }
 
-    return { ok: true, data: (parsed ?? {}) as T };
+    return { ok: true, status: res.status, data: (parsed ?? {}) as T };
   } catch {
     return {
       ok: false,
@@ -466,61 +468,88 @@ export const localWhatsAppService = {
       }))
       .filter((u) => u.name.length > 0 && u.phone.length > 0);
 
+    const countryCode = String(payload.countryCode || '249').trim() || '249';
     const rawImage = String(payload.imageUrl || '').trim();
-    let imageFields: Record<string, unknown> = {};
-    if (rawImage) {
-      const dataUrlMatch = /^data:([^;]+);base64,(.+)$/i.exec(rawImage);
+
+    const utf8ByteLength = (str: string): number => {
+      try {
+        if (typeof TextEncoder !== 'undefined') {
+          return new TextEncoder().encode(str).length;
+        }
+      } catch {}
+      return str.length * 2;
+    };
+
+    const basePayload: Record<string, unknown> = {
+      users: cleanUsers,
+      template: normalizedTemplate,
+      countryCode,
+      ...(typeof payload.sendContactCard === 'boolean'
+        ? { sendContactCard: payload.sendContactCard }
+        : {}),
+    };
+
+    const buildBodyWithImage = (
+      imgStr: string,
+      includeMediaMirror: boolean
+    ): Record<string, unknown> => {
+      if (!imgStr) return basePayload;
+
+      const dataUrlMatch = /^data:([^;]+);base64,(.+)$/i.exec(imgStr);
       if (dataUrlMatch) {
         const mimeType = payload.imageMimeType || dataUrlMatch[1] || 'image/jpeg';
-        const base64Body = payload.imageBase64 || dataUrlMatch[2];
+        const base64Body = dataUrlMatch[2];
         const ext = mimeType.includes('png')
           ? 'png'
           : mimeType.includes('webp')
           ? 'webp'
           : 'jpg';
         const filename = payload.imageFilename || `announcement.${ext}`;
-        imageFields = {
+
+        return {
+          ...basePayload,
           sendMode: 'media_caption',
           sendAsCaption: true,
           singleMessage: true,
-          image: rawImage,
-          imageUrl: rawImage,
-          imageBase64: base64Body,
+          image: imgStr,
           imageMimeType: mimeType,
           imageFilename: filename,
           caption: normalizedTemplate,
           mediaCaption: normalizedTemplate,
-          media: {
-            type: 'image',
-            data: base64Body,
-            base64: base64Body,
-            dataUrl: rawImage,
-            mimetype: mimeType,
-            mimeType,
-            filename,
-            caption: normalizedTemplate,
-            mediaCaption: normalizedTemplate,
-            sendAsCaption: true,
-          },
+          ...(includeMediaMirror
+            ? {
+                media: {
+                  type: 'image',
+                  data: base64Body,
+                  mimetype: mimeType,
+                  filename,
+                  caption: normalizedTemplate,
+                  mediaCaption: normalizedTemplate,
+                  sendAsCaption: true,
+                },
+              }
+            : {}),
         };
-      } else if (/^https?:\/\//i.test(rawImage)) {
+      }
+
+      if (/^https?:\/\//i.test(imgStr)) {
         const mimeType = payload.imageMimeType || 'image/jpeg';
         const filename = payload.imageFilename || 'announcement.jpg';
-        imageFields = {
+        return {
+          ...basePayload,
           sendMode: 'media_caption',
           sendAsCaption: true,
           singleMessage: true,
-          image: rawImage,
-          imageUrl: rawImage,
+          image: imgStr,
+          imageUrl: imgStr,
           imageMimeType: mimeType,
           imageFilename: filename,
           caption: normalizedTemplate,
           mediaCaption: normalizedTemplate,
           media: {
             type: 'image',
-            url: rawImage,
+            url: imgStr,
             mimetype: mimeType,
-            mimeType,
             filename,
             caption: normalizedTemplate,
             mediaCaption: normalizedTemplate,
@@ -528,26 +557,129 @@ export const localWhatsAppService = {
           },
         };
       }
-    }
 
-    const requestBody: Record<string, unknown> = {
-      users: cleanUsers,
-      template: normalizedTemplate,
-      countryCode: String(payload.countryCode || '249').trim() || '249',
-      ...(typeof payload.sendContactCard === 'boolean'
-        ? { sendContactCard: payload.sendContactCard }
-        : {}),
-      ...imageFields,
+      return basePayload;
     };
 
-    return requestLocalServer<Record<string, unknown>>(
-      '/send-bulk',
-      {
-        method: 'POST',
-        body: JSON.stringify(requestBody),
-      },
-      rawImage ? 30000 : 15000
+    if (!rawImage) {
+      return requestLocalServer<Record<string, unknown>>(
+        '/send-bulk',
+        {
+          method: 'POST',
+          body: JSON.stringify(basePayload),
+        },
+        15000
+      );
+    }
+
+    // Express default express.json() limit is 100kb (102,400 bytes).
+    // Budget every request strictly below 94,000 UTF-8 bytes so HTTP 413 never happens,
+    // and automatically retry with smaller budgets if a local server uses an even stricter cap.
+    const isDataUrl = /^data:image\//i.test(rawImage);
+    const overheadMetaBytes = utf8ByteLength(
+      JSON.stringify({
+        ...basePayload,
+        sendMode: 'media_caption',
+        sendAsCaption: true,
+        singleMessage: true,
+        imageMimeType: 'image/jpeg',
+        imageFilename: 'announcement.jpg',
+        caption: normalizedTemplate,
+        mediaCaption: normalizedTemplate,
+        media: {
+          type: 'image',
+          data: '',
+          mimetype: 'image/jpeg',
+          filename: 'announcement.jpg',
+          caption: normalizedTemplate,
+          mediaCaption: normalizedTemplate,
+          sendAsCaption: true,
+        },
+      })
     );
+
+    const attemptSpecs: Array<{ totalLimitBytes: number; preferMediaMirror: boolean }> = [
+      { totalLimitBytes: 94_000, preferMediaMirror: true },
+      { totalLimitBytes: 86_000, preferMediaMirror: false },
+      { totalLimitBytes: 46_000, preferMediaMirror: false },
+      { totalLimitBytes: 24_000, preferMediaMirror: false },
+    ];
+
+    let lastResult: LocalWhatsAppResult<Record<string, unknown>> = {
+      ok: false,
+      error: 'تعذر إرسال الرسالة مع الصورة إلى خادم الواتساب المحلي.',
+    };
+
+    for (let i = 0; i < attemptSpecs.length; i++) {
+      const spec = attemptSpecs[i];
+      const remainingBytes = spec.totalLimitBytes - overheadMetaBytes - 400;
+      if (remainingBytes < 6_000 && i < attemptSpecs.length - 1) {
+        continue;
+      }
+
+      let useMirror = spec.preferMediaMirror;
+      let maxCharsPerCopy = useMirror
+        ? Math.floor(remainingBytes / 2)
+        : Math.max(6_000, remainingBytes);
+
+      // If dual-copy budget would crush readability below 28KB per copy, prefer 1 crisp copy instead
+      if (useMirror && maxCharsPerCopy < 28_000) {
+        useMirror = false;
+        maxCharsPerCopy = Math.max(6_000, remainingBytes);
+      }
+
+      let candidateImage = rawImage;
+      if (isDataUrl && candidateImage.length > maxCharsPerCopy && payload.compressImageForBudget) {
+        try {
+          candidateImage = await payload.compressImageForBudget(maxCharsPerCopy);
+        } catch {
+          // keep current candidate
+        }
+      }
+
+      // Final exact-byte guard: if dual copy still exceeds limit, drop mirror to keep 1 sharp copy under budget
+      let bodyObj = buildBodyWithImage(candidateImage, useMirror);
+      let bodyStr = JSON.stringify(bodyObj);
+      if (useMirror && utf8ByteLength(bodyStr) > spec.totalLimitBytes) {
+        bodyObj = buildBodyWithImage(candidateImage, false);
+        bodyStr = JSON.stringify(bodyObj);
+      }
+      if (
+        isDataUrl &&
+        utf8ByteLength(bodyStr) > spec.totalLimitBytes &&
+        payload.compressImageForBudget
+      ) {
+        const strictChars = Math.max(
+          5_000,
+          spec.totalLimitBytes - overheadMetaBytes - 600
+        );
+        try {
+          candidateImage = await payload.compressImageForBudget(strictChars);
+          bodyObj = buildBodyWithImage(candidateImage, false);
+          bodyStr = JSON.stringify(bodyObj);
+        } catch {}
+      }
+
+      const res = await requestLocalServer<Record<string, unknown>>(
+        '/send-bulk',
+        {
+          method: 'POST',
+          body: bodyStr,
+        },
+        30000
+      );
+
+      if (res.ok || res.unreachable || res.status !== 413) {
+        return res;
+      }
+      lastResult = res;
+    }
+
+    return {
+      ...lastResult,
+      error:
+        'رفض خادم الواتساب المحلي حجم الطلب (رمز الخطأ: 413). تأكد من رفع حد express.json({ limit: "25mb" }) في خادم الواتساب المحلي إذا كانت القائمة كبيرة جداً.',
+    };
   },
 
   async updateSettings(

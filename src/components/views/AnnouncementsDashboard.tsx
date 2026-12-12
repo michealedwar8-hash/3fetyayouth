@@ -216,12 +216,25 @@ function compressImageDataUrl(
         const steps: Array<[number, number]> = [
           [Math.min(maxWidth, 800), 0.72],
           [Math.min(maxWidth, 680), 0.65],
-          [Math.min(maxWidth, 560), 0.58],
-          [Math.min(maxWidth, 480), 0.5],
+          [Math.min(maxWidth, 580), 0.58],
+          [Math.min(maxWidth, 480), 0.52],
+          [Math.min(maxWidth, 400), 0.46],
+          [Math.min(maxWidth, 340), 0.42],
+          [Math.min(maxWidth, 280), 0.36],
+          [Math.min(maxWidth, 220), 0.32],
+          [Math.min(maxWidth, 180), 0.28],
         ];
         for (const [sw, sq] of steps) {
           out = render(sw, sq);
           if (out.length <= maxBytes) break;
+        }
+        // Final dynamic fallback in case image is extremely noisy/dense
+        let dynW = 160;
+        let dynQ = 0.25;
+        while (out.length > maxBytes && dynW >= 90) {
+          out = render(dynW, dynQ);
+          dynW = Math.round(dynW * 0.8);
+          dynQ = Math.max(0.18, dynQ - 0.03);
         }
       }
       resolve(out);
@@ -632,36 +645,25 @@ export const AnnouncementsDashboard: React.FC<AnnouncementsDashboardProps> = ({
     const countryCodeToUse =
       waStatus.settings.countryCode?.trim() || waCountryCode.trim() || '249';
 
-    // Ensure attached image is compact enough (< ~72KB) to pass even default Express JSON limits on localhost:3001
-    let waImageToSend: string | undefined = undefined;
-    if (imageUrl && imageUrl.trim() !== '') {
-      if (imageUrl.startsWith('data:image/')) {
-        try {
-          waImageToSend =
-            imageUrl.length > 72_000
-              ? await compressImageDataUrl(imageUrl, 760, 0.72, 72_000)
-              : imageUrl;
-        } catch {
-          waImageToSend = imageUrl;
-        }
-      } else {
-        waImageToSend = imageUrl.trim();
-      }
-    }
+    const trimmedImage = imageUrl && imageUrl.trim() !== '' ? imageUrl.trim() : undefined;
 
     const res = await localWhatsAppService.sendBulk({
       users: targetWhatsAppUsers,
       template: normalizedWhatsAppTemplate,
       countryCode: countryCodeToUse,
       sendContactCard: waSendContactCard,
-      imageUrl: waImageToSend,
+      imageUrl: trimmedImage,
+      compressImageForBudget: trimmedImage?.startsWith('data:image/')
+        ? (maxDataUrlChars: number) =>
+            compressImageDataUrl(trimmedImage, 760, 0.76, maxDataUrlChars)
+        : undefined,
     });
 
     setIsSendingWhatsApp(false);
 
     if (res.ok) {
       setWaStatus((prev) => (prev ? { ...prev, isSending: true } : prev));
-      const withImgSuffix = waImageToSend ? ' (مع الصورة المرفقة)' : '';
+      const withImgSuffix = trimmedImage ? ' (صورة + تعليق Media Caption في رسالة واحدة)' : '';
       const msg =
         targetAudience === 'specific_person' && selectedTargetMember
           ? `بدأ إرسال رسالة الواتساب الخاصة${withImgSuffix} إلى ${selectedTargetMember.fullName} بنجاح عبر خادم الواتساب المحلي.`
