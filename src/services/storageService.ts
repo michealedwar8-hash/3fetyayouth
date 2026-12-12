@@ -4733,7 +4733,8 @@ function startCloudflareRealtime(): void {
       if (msg.type === 'assignments_live_sync') {
         const incTs = Number(msg.updatedAt || msg.at || 0);
         const locTs = getLocalAssignmentsUpdatedAt();
-        if (incTs >= locTs) {
+        const isAuthoritativeSpecialLink = msg.source === 'special_link';
+        if (isAuthoritativeSpecialLink || incTs >= locTs) {
           let didChange = false;
           if (Array.isArray(msg.deletedAssignmentIds) && msg.deletedAssignmentIds.length > 0) {
             const curDel = getLocalDeletedAssignmentIds();
@@ -4762,7 +4763,11 @@ function startCloudflareRealtime(): void {
             try { prevArr = JSON.parse(prevRaw) || []; } catch { prevArr = []; }
             // Protect against same-timestamp empty echo wiping local assignments while in special mode
             const shouldSkipEmptyEcho =
-              incTs === locTs && cleanIncoming.length === 0 && prevArr.length > 0 && msg.mode !== 'general';
+              !isAuthoritativeSpecialLink &&
+              incTs === locTs &&
+              cleanIncoming.length === 0 &&
+              prevArr.length > 0 &&
+              msg.mode !== 'general';
             if (!shouldSkipEmptyEcho) {
               const nextRaw = JSON.stringify(cleanIncoming);
               if (prevRaw !== nextRaw) {
@@ -4792,17 +4797,28 @@ function startCloudflareRealtime(): void {
         if (Array.isArray(msg.deletedVisitationNoteIds)) {
           const curDelRaw = safeStorage.getItem(DELETED_VISITATION_NOTES_STORAGE_KEY);
           const curDel: string[] = curDelRaw ? JSON.parse(curDelRaw) : [];
-          const delSet = new Set([...(Array.isArray(curDel) ? curDel : []), ...msg.deletedVisitationNoteIds]);
+          const delSet = new Set([...(Array.isArray(curDel) ? curDel : []), ...msg.deletedVisitationNoteIds.map(String)]);
           safeStorage.setItem(DELETED_VISITATION_NOTES_STORAGE_KEY, JSON.stringify(Array.from(delSet)));
         }
         if (Array.isArray(msg.visitationNotes)) {
           const curDel = storageService.getDeletedVisitationNoteIds();
-          const clean = msg.visitationNotes.filter((n: any) => n && n.id && !curDel.has(n.id));
-          safeStorage.setItem(VISITATION_NOTES_STORAGE_KEY, JSON.stringify(clean));
+          const noteMap = new Map<string, VisitationNote>();
+          // Preserve locally added notes minus confirmed tombstones, then overlay authoritative remote notes
+          const existingLocal = storageService.getVisitationNotes();
+          existingLocal.forEach((n) => {
+            if (n && n.id && !curDel.has(n.id)) noteMap.set(n.id, n);
+          });
+          msg.visitationNotes.forEach((n: any) => {
+            if (n && n.id && !curDel.has(String(n.id))) noteMap.set(String(n.id), n);
+          });
+          const merged = Array.from(noteMap.values()).sort(
+            (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
+          );
+          safeStorage.setItem(VISITATION_NOTES_STORAGE_KEY, JSON.stringify(merged));
           if (msg.targetMemberId) {
             storageService.syncMemberNotesFromVisitationNotes(msg.targetMemberId);
           } else {
-            const uniqueIds = Array.from(new Set(clean.map((n: any) => n.memberId).filter(Boolean)));
+            const uniqueIds = Array.from(new Set(merged.map((n: any) => n.memberId).filter(Boolean)));
             uniqueIds.slice(0, 30).forEach((mid: any) => storageService.syncMemberNotesFromVisitationNotes(String(mid)));
           }
         }
@@ -10403,6 +10419,34 @@ export const storageService = {
       }
     }
 
+    if (Array.isArray(remote.deletedVisitationNoteIds) && remote.deletedVisitationNoteIds.length > 0) {
+      const curDelNotes = this.getDeletedVisitationNoteIds();
+      const mergedDelNotes = new Set<string>([...Array.from(curDelNotes), ...remote.deletedVisitationNoteIds.map(String)]);
+      if (mergedDelNotes.size !== curDelNotes.size) {
+        safeStorage.setItem(DELETED_VISITATION_NOTES_STORAGE_KEY, JSON.stringify(Array.from(mergedDelNotes)));
+        changed = true;
+      }
+    }
+    if (Array.isArray(remote.visitationNotes) && Date.now() - lastNotesMutationAt > 2500) {
+      const delNotes = this.getDeletedVisitationNoteIds();
+      const noteMap = new Map<string, VisitationNote>();
+      this.getVisitationNotes().forEach((n) => {
+        if (n && n.id && !delNotes.has(n.id)) noteMap.set(n.id, n);
+      });
+      remote.visitationNotes.forEach((n: any) => {
+        if (n && n.id && !delNotes.has(String(n.id))) noteMap.set(String(n.id), n);
+      });
+      const mergedNotes = Array.from(noteMap.values()).sort(
+        (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
+      );
+      const prevNotesRaw = safeStorage.getItem(VISITATION_NOTES_STORAGE_KEY) || '[]';
+      const nextNotesRaw = JSON.stringify(mergedNotes);
+      if (prevNotesRaw !== nextNotesRaw) {
+        safeStorage.setItem(VISITATION_NOTES_STORAGE_KEY, nextNotesRaw);
+        changed = true;
+      }
+    }
+
     if (changed) {
       notifySyncListeners();
     }
@@ -11221,7 +11265,7 @@ export const storageService = {
       {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ memberId, servantName: actorServant })
+        body: JSON.stringify({ memberId, servantName: actorServant, completed: isNowCompleted })
       },
       {
         visitationMode: currentMode,
@@ -13557,7 +13601,14 @@ export const storageService = {
       }
     }
     if (memberId) {
-      return list.filter(n => n.memberId === memberId).sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+      const targetBase = getBaseMemberId(memberId);
+      const targetBare = targetBase.replace(/^reg_member_/, '');
+      return list
+        .filter((n) => {
+          const nb = getBaseMemberId(n.memberId || '');
+          return n.memberId === memberId || nb === targetBase || (targetBare !== '' && nb.replace(/^reg_member_/, '') === targetBare);
+        })
+        .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
     }
     return list.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
   },

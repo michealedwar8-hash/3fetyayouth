@@ -4320,7 +4320,7 @@ app.post('/api/assignments', (req, res) => {
 app.post('/api/assignments/:id/toggle-completed', async (req, res) => {
   try {
     const { id } = req.params;
-    const { memberId, servantName } = req.body;
+    const { memberId, servantName, completed } = req.body;
     if (!memberId) {
       return res.status(400).json({ success: false, error: 'memberId مطلوب' });
     }
@@ -4343,17 +4343,32 @@ app.post('/api/assignments/:id/toggle-completed', async (req, res) => {
       asgn.completedDetails = {};
     }
 
+    const normBare = (v: string) => String(v || '').trim().replace(/^reg_member_/, '').replace(/-ROW-\d+$/i, '');
+    const mBare = normBare(memberId);
+    const matchesMember = (cid: string) => cid === memberId || (mBare !== '' && normBare(cid) === mBare);
+
     const compSet = new Set<string>(asgn.completedMemberIds);
+    const currentlyCompleted = Array.from(compSet).some(matchesMember);
+    const desiredCompleted = typeof completed === 'boolean' ? completed : !currentlyCompleted;
     let isCompleted = false;
     const nowIso = new Date().toISOString();
     const actorServant = servantName || asgn.servantName || 'خادم';
 
-    if (compSet.has(memberId)) {
-      compSet.delete(memberId);
+    if (!desiredCompleted) {
+      for (const cid of Array.from(compSet)) {
+        if (matchesMember(cid)) compSet.delete(cid);
+      }
+      for (const k of Object.keys(asgn.completedDetails)) {
+        if (matchesMember(k)) delete asgn.completedDetails[k];
+      }
+      for (const k of Object.keys(db.specialVisitedMembers)) {
+        if (matchesMember(k)) delete db.specialVisitedMembers[k];
+      }
       isCompleted = false;
-      delete asgn.completedDetails[memberId];
-      delete db.specialVisitedMembers[memberId];
     } else {
+      for (const cid of Array.from(compSet)) {
+        if (matchesMember(cid)) compSet.delete(cid);
+      }
       compSet.add(memberId);
       isCompleted = true;
       asgn.completedDetails[memberId] = {
@@ -4370,7 +4385,7 @@ app.post('/api/assignments/:id/toggle-completed', async (req, res) => {
 
     asgn.completedMemberIds = Array.from(compSet);
 
-    const nowTs = Date.now();
+    const nowTs = Math.max(Number((db as any).assignmentsUpdatedAt || 0) + 1, Date.now());
     (db as any).assignmentsUpdatedAt = nowTs;
     saveDatabase(db);
     console.log(`[API] Special assignment ${id} member ${memberId} toggled (Special Visitation ONLY): ${isCompleted}. Total special visited: ${Object.keys(db.specialVisitedMembers).length}`);
@@ -4675,6 +4690,7 @@ app.post('/api/special-link/:token/toggle-completed', async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     const token = decodeURIComponent(req.params.token || '');
     const memberId = String(req.body?.memberId || '').trim();
+    const explicitCompleted = typeof req.body?.completed === 'boolean' ? req.body.completed : undefined;
     if (!memberId) {
       return res.status(400).json({ success: false, error: 'memberId مطلوب' });
     }
@@ -4688,30 +4704,48 @@ app.post('/api/special-link/:token/toggle-completed', async (req, res) => {
         error: resolved.error
       });
     }
-    const targetMember = resolved.members.find((m: any) => m.id === memberId);
+    const normBare = (v: string) => String(v || '').trim().replace(/^reg_member_/, '').replace(/-ROW-\d+$/i, '');
+    const reqBare = normBare(memberId);
+    const targetMember = resolved.members.find((m: any) => m.id === memberId || (reqBare !== '' && normBare(m.id) === reqBare));
     if (!targetMember) {
       return res.status(403).json({ success: false, error: 'هذا المخدوم غير مدرج في تكليفك الحالي' });
     }
+    const canonicalMemberId = targetMember.id;
+    const canonBare = normBare(canonicalMemberId);
+    const matchesMember = (cid: string) => cid === canonicalMemberId || cid === memberId || (canonBare !== '' && normBare(cid) === canonBare);
+
     if (!db.specialVisitedMembers || typeof db.specialVisitedMembers !== 'object') {
       db.specialVisitedMembers = {};
     }
-    const nowIso = new Date().toISOString();
+    const nowTs = Math.max(Number((db as any).assignmentsUpdatedAt || 0) + 1, Date.now());
+    const nowIso = new Date(nowTs).toISOString();
     const target = { ...db.assignments[resolved.targetIdx] };
     const actorServant = resolved.servant.displayName || resolved.servant.fullName || target.servantName || 'خادم';
     const comp = new Set<string>(Array.isArray(target.completedMemberIds) ? target.completedMemberIds : []);
     const details: Record<string, { visitedBy: string; visitedAt: string }> = { ...(target.completedDetails || {}) };
+    const currentlyCompleted = Array.from(comp).some(matchesMember);
+    const desiredCompleted = typeof explicitCompleted === 'boolean' ? explicitCompleted : !currentlyCompleted;
     let isCompleted = false;
 
-    if (comp.has(memberId)) {
-      comp.delete(memberId);
-      delete details[memberId];
-      delete db.specialVisitedMembers[memberId];
+    if (!desiredCompleted) {
+      for (const cid of Array.from(comp)) {
+        if (matchesMember(cid)) comp.delete(cid);
+      }
+      for (const k of Object.keys(details)) {
+        if (matchesMember(k)) delete details[k];
+      }
+      for (const k of Object.keys(db.specialVisitedMembers)) {
+        if (matchesMember(k)) delete db.specialVisitedMembers[k];
+      }
       isCompleted = false;
     } else {
-      comp.add(memberId);
-      details[memberId] = { visitedBy: actorServant, visitedAt: nowIso };
-      db.specialVisitedMembers[memberId] = {
-        memberId,
+      for (const cid of Array.from(comp)) {
+        if (matchesMember(cid)) comp.delete(cid);
+      }
+      comp.add(canonicalMemberId);
+      details[canonicalMemberId] = { visitedBy: actorServant, visitedAt: nowIso };
+      db.specialVisitedMembers[canonicalMemberId] = {
+        memberId: canonicalMemberId,
         visitedBy: actorServant,
         visitedAt: nowIso,
         assignmentId: target.id
@@ -4722,23 +4756,30 @@ app.post('/api/special-link/:token/toggle-completed', async (req, res) => {
     target.completedMemberIds = Array.from(comp);
     target.completedDetails = details;
     db.assignments[resolved.targetIdx] = target;
+    (db as any).assignmentsUpdatedAt = nowTs;
 
     saveDatabase(db);
     broadcastServerEvent('ASSIGNMENTS_UPDATED', {
       assignments: db.assignments,
       updatedAssignment: target,
-      specialVisitedMembers: db.specialVisitedMembers
+      specialVisitedMembers: db.specialVisitedMembers,
+      updatedAt: nowTs,
+      mode: db.visitationMode || 'special'
     });
     broadcastServerEvent('SPECIAL_VISITATION_UPDATED', {
       specialVisitedMembers: db.specialVisitedMembers,
-      assignments: db.assignments
+      assignments: db.assignments,
+      updatedAt: nowTs
     });
 
     res.json({
       success: true,
       isCompleted,
       assignment: target,
-      specialVisitedMembers: db.specialVisitedMembers
+      assignments: db.assignments,
+      specialVisitedMembers: db.specialVisitedMembers,
+      updatedAt: nowTs,
+      mode: db.visitationMode || 'special'
     });
 
     persistSystemStateToSupabase(db).catch(() => {});
@@ -4753,6 +4794,7 @@ app.post('/api/special-link/:token/notes', async (req, res) => {
     const token = decodeURIComponent(req.params.token || '');
     const memberId = String(req.body?.memberId || '').trim();
     const noteText = String(req.body?.notes || '').trim().slice(0, 2000);
+    const clientNoteId = typeof req.body?.noteId === 'string' && req.body.noteId.trim() ? req.body.noteId.trim() : '';
     if (!memberId || !noteText) {
       return res.status(400).json({ success: false, error: 'memberId والملاحظة مطلوبان' });
     }
@@ -4766,7 +4808,9 @@ app.post('/api/special-link/:token/notes', async (req, res) => {
         error: resolved.error
       });
     }
-    const targetMember = resolved.members.find((m: any) => m.id === memberId);
+    const normBare = (v: string) => String(v || '').trim().replace(/^reg_member_/, '').replace(/-ROW-\d+$/i, '');
+    const reqBare = normBare(memberId);
+    const targetMember = resolved.members.find((m: any) => m.id === memberId || (reqBare !== '' && normBare(m.id) === reqBare));
     if (!targetMember) {
       return res.status(403).json({ success: false, error: 'هذا المخدوم غير مدرج في تكليفك الحالي' });
     }
@@ -4774,8 +4818,9 @@ app.post('/api/special-link/:token/notes', async (req, res) => {
     if (!Array.isArray(db.deletedVisitationNoteIds)) db.deletedVisitationNoteIds = [];
 
     const nowTs = Date.now();
-    const newNote = {
-      id: `vnote_${nowTs}_${Math.random().toString(36).substring(2, 7)}`,
+    const existingDup = clientNoteId ? db.visitationNotes.find((n: any) => n && n.id === clientNoteId) : null;
+    const newNote = existingDup || {
+      id: clientNoteId || `vnote_${nowTs}_${Math.random().toString(36).substring(2, 7)}`,
       memberId: targetMember.id,
       memberName: targetMember.fullName,
       authorName: resolved.servant.displayName || resolved.servant.fullName,
@@ -4784,7 +4829,9 @@ app.post('/api/special-link/:token/notes', async (req, res) => {
       createdAt: new Date(nowTs).toISOString()
     };
 
-    db.visitationNotes.unshift(newNote);
+    if (!existingDup) {
+      db.visitationNotes.unshift(newNote);
+    }
     const delSet = new Set(db.deletedVisitationNoteIds);
     db.visitationNotes = db.visitationNotes.filter((n: any) => n && n.id && !delSet.has(n.id));
 
@@ -4797,11 +4844,14 @@ app.post('/api/special-link/:token/notes', async (req, res) => {
       deletedNoteIds: db.deletedVisitationNoteIds
     });
 
-    const memberNotes = db.visitationNotes.filter((n: any) => n && n.memberId === targetMember.id);
+    const tBare = normBare(targetMember.id);
+    const memberNotes = db.visitationNotes.filter((n: any) => n && (n.memberId === targetMember.id || (tBare !== '' && normBare(n.memberId) === tBare)));
     res.json({
       success: true,
       note: newNote,
       notesCount: memberNotes.length,
+      visitationNotes: db.visitationNotes,
+      deletedVisitationNoteIds: db.deletedVisitationNoteIds,
       leaderNotes: resolved.servant.isResponsibleLeader ? memberNotes : undefined
     });
 

@@ -8,7 +8,8 @@ import {
   CLOUDFLARE_WORKER_URL,
   isSameOriginCloudflareWorkerHost,
   getBaseMemberId,
-  isCloudflareRealtimeConnected
+  isCloudflareRealtimeConnected,
+  broadcastCloudflareRealtime
 } from '../cloudflareDb';
 import { WhatsAppSelectorModal } from './WhatsAppSelectorModal';
 import {
@@ -22,7 +23,6 @@ import {
   Clock,
   RefreshCw,
   ShieldAlert,
-  Lock,
   Edit3,
   Save,
   X,
@@ -87,16 +87,61 @@ export const SpecialLinkVisitationPortal: React.FC<SpecialLinkVisitationPortalPr
 
   const apiBaseRef = useRef<string>('');
   const hasLoadedSuccessRef = useRef<boolean>(false);
+  const fetchSeqRef = useRef<number>(0);
+  const lastLocalMutationAtRef = useRef<number>(0);
+  const pendingToggleMapRef = useRef<
+    Map<string, { desired: boolean; until: number; visitedBy: string; visitedAt: string }>
+  >(new Map());
+
+  const mergePendingTogglesOntoAssignment = useCallback((rawAsgn: SpecialAssignment | null): SpecialAssignment | null => {
+    if (!rawAsgn) return null;
+    const now = Date.now();
+    const map = pendingToggleMapRef.current;
+    for (const [key, entry] of Array.from(map.entries())) {
+      if (now >= entry.until) {
+        map.delete(key);
+      }
+    }
+    if (map.size === 0) return rawAsgn;
+
+    const compSet = new Set<string>(Array.isArray(rawAsgn.completedMemberIds) ? rawAsgn.completedMemberIds : []);
+    const details = { ...(rawAsgn.completedDetails || {}) };
+
+    for (const [mid, entry] of Array.from(map.entries())) {
+      const mBase = getBaseMemberId(mid);
+      const mBare = mBase.replace(/^reg_member_/, '');
+      const matches = (cid: string) => {
+        const cb = getBaseMemberId(cid);
+        return cid === mid || cb === mBase || (mBare !== '' && cb.replace(/^reg_member_/, '') === mBare);
+      };
+      for (const cid of Array.from(compSet)) {
+        if (matches(cid)) compSet.delete(cid);
+      }
+      for (const k of Object.keys(details)) {
+        if (matches(k)) delete details[k];
+      }
+      if (entry.desired) {
+        compSet.add(mid);
+        details[mid] = { visitedBy: entry.visitedBy, visitedAt: entry.visitedAt };
+      }
+    }
+
+    return {
+      ...rawAsgn,
+      completedMemberIds: Array.from(compSet),
+      completedDetails: details
+    };
+  }, []);
 
   const applyPayload = useCallback((data: SpecialLinkResponse) => {
     setRevokedError(null);
-    setAssignment(data.assignment || null);
+    setAssignment(mergePendingTogglesOntoAssignment(data.assignment || null));
     setServant(data.servant || null);
     setMembers(Array.isArray(data.members) ? data.members : []);
     setNotesCountsByMember(data.notesCountsByMember || {});
     setNotesByMemberForLeader(data.notesByMemberForLeader || {});
     hasLoadedSuccessRef.current = true;
-  }, []);
+  }, [mergePendingTogglesOntoAssignment]);
 
   const triggerRevoked = useCallback((msg?: string) => {
     setAssignment(null);
@@ -117,11 +162,13 @@ export const SpecialLinkVisitationPortal: React.FC<SpecialLinkVisitationPortalPr
       return;
     }
 
+    const mySeq = ++fetchSeqRef.current;
     if (showSpinner) setIsRefreshing(true);
 
     const encodedToken = encodeURIComponent(cleanToken);
-    const sameOriginUrl = `/api/special-link/${encodedToken}`;
-    const workerUrl = `${CLOUDFLARE_WORKER_URL}/api/special-link/${encodedToken}`;
+    const cacheBuster = `t=${Date.now()}`;
+    const sameOriginUrl = `/api/special-link/${encodedToken}?${cacheBuster}`;
+    const workerUrl = `${CLOUDFLARE_WORKER_URL}/api/special-link/${encodedToken}?${cacheBuster}`;
 
     const attemptFetch = async (url: string): Promise<{ status: number; data: SpecialLinkResponse | null; networkError: boolean }> => {
       try {
@@ -139,7 +186,9 @@ export const SpecialLinkVisitationPortal: React.FC<SpecialLinkVisitationPortalPr
 
     try {
       const preferredBase = apiBaseRef.current;
-      const primaryUrl = preferredBase ? `${preferredBase}/api/special-link/${encodedToken}` : sameOriginUrl;
+      const primaryUrl = preferredBase
+        ? `${preferredBase}/api/special-link/${encodedToken}?${cacheBuster}`
+        : sameOriginUrl;
       let res = await attemptFetch(primaryUrl);
 
       if (
@@ -153,6 +202,11 @@ export const SpecialLinkVisitationPortal: React.FC<SpecialLinkVisitationPortalPr
           apiBaseRef.current = CLOUDFLARE_WORKER_URL;
           res = fallback;
         }
+      }
+
+      // Discard stale GET responses if a newer local toggle/note mutation or newer fetch occurred while in flight
+      if (mySeq !== fetchSeqRef.current) {
+        return;
       }
 
       if (res.status === 200 && res.data?.success && res.data.assignment) {
@@ -173,6 +227,7 @@ export const SpecialLinkVisitationPortal: React.FC<SpecialLinkVisitationPortalPr
 
   const safeFetchSpecialLink = useCallback(async (isManualRefresh = false) => {
     if (isFetchingLinkRef.current) return;
+    if (!isManualRefresh && Date.now() - lastLocalMutationAtRef.current < 3500) return;
     isFetchingLinkRef.current = true;
     lastLinkFetchAtRef.current = Date.now();
     try {
@@ -185,8 +240,9 @@ export const SpecialLinkVisitationPortal: React.FC<SpecialLinkVisitationPortalPr
   useEffect(() => {
     hasLoadedSuccessRef.current = false;
     apiBaseRef.current = '';
+    pendingToggleMapRef.current.clear();
     setIsLoading(true);
-    safeFetchSpecialLink(false);
+    safeFetchSpecialLink(true);
 
     let disposed = false;
     let pollTimer: ReturnType<typeof setTimeout> | null = null;
@@ -205,14 +261,14 @@ export const SpecialLinkVisitationPortal: React.FC<SpecialLinkVisitationPortalPr
 
     const handleWake = () => {
       if (typeof document === 'undefined' || document.visibilityState === 'visible') {
-        if (Date.now() - lastLinkFetchAtRef.current >= 1500) {
+        if (Date.now() - lastLinkFetchAtRef.current >= 1500 && Date.now() - lastLocalMutationAtRef.current >= 3500) {
           safeFetchSpecialLink(false);
         }
       }
     };
 
     const unsubStorage = storageService.subscribe(() => {
-      if (Date.now() - lastLinkFetchAtRef.current >= 1800) {
+      if (Date.now() - lastLinkFetchAtRef.current >= 1800 && Date.now() - lastLocalMutationAtRef.current >= 3500) {
         safeFetchSpecialLink(false);
       }
     });
@@ -242,17 +298,41 @@ export const SpecialLinkVisitationPortal: React.FC<SpecialLinkVisitationPortalPr
 
     const prevAssignment = assignment;
     const actorServant = servant?.displayName || servant?.fullName || assignment.servantName || 'خادم';
-    const nowIso = new Date().toISOString();
+    const nowTs = Date.now();
+    const nowIso = new Date(nowTs).toISOString();
+
+    const mBase = getBaseMemberId(memberId);
+    const mBare = mBase.replace(/^reg_member_/, '');
+    const matchesMember = (cid: string) => {
+      const cb = getBaseMemberId(cid);
+      return cid === memberId || cb === mBase || (mBare !== '' && cb.replace(/^reg_member_/, '') === mBare);
+    };
+
     const curSet = new Set<string>(assignment.completedMemberIds || []);
     const nextDetails = { ...(assignment.completedDetails || {}) };
+    const currentlyCompleted = Array.from(curSet).some(matchesMember);
+    const nextCompleted = !currentlyCompleted;
 
-    if (curSet.has(memberId)) {
-      curSet.delete(memberId);
-      delete nextDetails[memberId];
-    } else {
+    for (const cid of Array.from(curSet)) {
+      if (matchesMember(cid)) curSet.delete(cid);
+    }
+    for (const k of Object.keys(nextDetails)) {
+      if (matchesMember(k)) delete nextDetails[k];
+    }
+    if (nextCompleted) {
       curSet.add(memberId);
       nextDetails[memberId] = { visitedBy: actorServant, visitedAt: nowIso };
     }
+
+    // Invalidate any in-flight GET poll and protect this member's state from stale overwrites
+    fetchSeqRef.current += 1;
+    lastLocalMutationAtRef.current = nowTs;
+    pendingToggleMapRef.current.set(memberId, {
+      desired: nextCompleted,
+      until: nowTs + 10000,
+      visitedBy: actorServant,
+      visitedAt: nowIso
+    });
 
     setAssignment({
       ...assignment,
@@ -262,35 +342,68 @@ export const SpecialLinkVisitationPortal: React.FC<SpecialLinkVisitationPortalPr
 
     const encodedToken = encodeURIComponent(token.trim());
     const primaryUrl = `${apiBaseRef.current}/api/special-link/${encodedToken}/toggle-completed`;
+    const payloadJson = JSON.stringify({ memberId, completed: nextCompleted });
 
     try {
       const res = await fetch(primaryUrl, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ memberId })
+        cache: 'no-store',
+        headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-cache, no-store' },
+        body: payloadJson
       });
       const data = await res.json().catch(() => null);
       if (res.status === 404 || res.status === 403 || data?.revoked) {
+        pendingToggleMapRef.current.delete(memberId);
         triggerRevoked(data?.error);
         return;
       }
       if (!res.ok || !data?.success) {
+        pendingToggleMapRef.current.delete(memberId);
         setAssignment(prevAssignment);
         showTempToast(data?.error || 'تعذر حفظ حالة الافتقاد، حاول مرة أخرى.');
         return;
       }
+
+      const confirmedCompleted = typeof data.isCompleted === 'boolean' ? data.isCompleted : nextCompleted;
+      const confirmedAt = Date.now();
+      lastLocalMutationAtRef.current = confirmedAt;
+      pendingToggleMapRef.current.set(memberId, {
+        desired: confirmedCompleted,
+        until: confirmedAt + 4000,
+        visitedBy: actorServant,
+        visitedAt: nowIso
+      });
+
       if (data.assignment) {
-        setAssignment(data.assignment);
+        setAssignment(mergePendingTogglesOntoAssignment(data.assignment));
+      }
+
+      // Belt-and-suspenders instant realtime push on top of Worker's awaited rpcBroadcast
+      if (Array.isArray(data.assignments)) {
+        try {
+          broadcastCloudflareRealtime({
+            type: 'assignments_live_sync',
+            source: 'special_link',
+            assignments: data.assignments,
+            specialVisitedMembers: data.specialVisitedMembers || {},
+            mode: data.mode || 'special',
+            updatedAt: Number(data.updatedAt || confirmedAt),
+            modeUpdatedAt: Number(data.modeUpdatedAt || confirmedAt),
+            at: confirmedAt
+          });
+        } catch {}
       }
 
       if (!isSameOriginCloudflareWorkerHost() && apiBaseRef.current === '') {
         fetch(`${CLOUDFLARE_WORKER_URL}/api/special-link/${encodedToken}/toggle-completed`, {
           method: 'POST',
+          cache: 'no-store',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ memberId })
+          body: payloadJson
         }).catch(() => {});
       }
     } catch {
+      pendingToggleMapRef.current.delete(memberId);
       setAssignment(prevAssignment);
       showTempToast('تعذر الاتصال بالخادم، تأكد من اتصال الإنترنت.');
     } finally {
@@ -303,15 +416,25 @@ export const SpecialLinkVisitationPortal: React.FC<SpecialLinkVisitationPortalPr
     if (!selectedNoteMember || !newNoteText.trim() || isSavingNote) return;
 
     const noteContent = newNoteText.trim();
+    const noteId = `vnote_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
     setIsSavingNote(true);
+    fetchSeqRef.current += 1;
+    lastLocalMutationAtRef.current = Date.now();
+
     const encodedToken = encodeURIComponent(token.trim());
     const primaryUrl = `${apiBaseRef.current}/api/special-link/${encodedToken}/notes`;
+    const notePayloadJson = JSON.stringify({
+      memberId: selectedNoteMember.id,
+      notes: noteContent,
+      noteId
+    });
 
     try {
       const res = await fetch(primaryUrl, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ memberId: selectedNoteMember.id, notes: noteContent })
+        cache: 'no-store',
+        headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-cache, no-store' },
+        body: notePayloadJson
       });
       const data = await res.json().catch(() => null);
       if (res.status === 404 || res.status === 403 || data?.revoked) {
@@ -323,6 +446,7 @@ export const SpecialLinkVisitationPortal: React.FC<SpecialLinkVisitationPortalPr
         return;
       }
 
+      lastLocalMutationAtRef.current = Date.now();
       setNotesCountsByMember((prev) => ({
         ...prev,
         [selectedNoteMember.id]:
@@ -337,6 +461,20 @@ export const SpecialLinkVisitationPortal: React.FC<SpecialLinkVisitationPortalPr
         }));
       }
 
+      // Belt-and-suspenders instant realtime push so leader dashboards update immediately
+      if (Array.isArray(data.visitationNotes)) {
+        try {
+          broadcastCloudflareRealtime({
+            type: 'visitation_notes_sync',
+            source: 'special_link',
+            targetMemberId: selectedNoteMember.id,
+            visitationNotes: data.visitationNotes,
+            deletedVisitationNoteIds: Array.isArray(data.deletedVisitationNoteIds) ? data.deletedVisitationNoteIds : [],
+            at: Date.now()
+          });
+        } catch {}
+      }
+
       setNewNoteText('');
       setNoteSaveSuccess(true);
       setTimeout(() => setNoteSaveSuccess(false), 4000);
@@ -344,8 +482,9 @@ export const SpecialLinkVisitationPortal: React.FC<SpecialLinkVisitationPortalPr
       if (!isSameOriginCloudflareWorkerHost() && apiBaseRef.current === '') {
         fetch(`${CLOUDFLARE_WORKER_URL}/api/special-link/${encodedToken}/notes`, {
           method: 'POST',
+          cache: 'no-store',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ memberId: selectedNoteMember.id, notes: noteContent })
+          body: notePayloadJson
         }).catch(() => {});
       }
     } catch {
@@ -708,7 +847,7 @@ export const SpecialLinkVisitationPortal: React.FC<SpecialLinkVisitationPortalPr
               <div className="flex items-center justify-between flex-wrap gap-1.5">
                 <label className="text-xs font-black text-purple-950 flex items-center gap-1.5">
                   <Edit3 className="w-3.5 h-3.5 text-purple-700" />
-                  <span>تدوين ملاحظة رعوية جديدة:</span>
+                  <span>تدوين ملاحظة:</span>
                 </label>
                 <span className="text-[10px] bg-purple-100 text-purple-800 font-bold px-2.5 py-0.5 rounded-full">
                   تُسجل باسم: {servant.displayName}
@@ -738,26 +877,23 @@ export const SpecialLinkVisitationPortal: React.FC<SpecialLinkVisitationPortalPr
                   className="px-4 py-2 rounded-xl bg-purple-700 hover:bg-purple-800 text-white font-black text-xs transition shadow-sm flex items-center gap-1.5 disabled:opacity-50 cursor-pointer"
                 >
                   <Save className="w-3.5 h-3.5" />
-                  <span>{isSavingNote ? 'جاري الحفظ...' : 'حفظ الملاحظة الرعوية'}</span>
+                  <span>{isSavingNote ? 'جاري الحفظ...' : 'حفظ الملاحظة'}</span>
                 </button>
               </div>
             </form>
 
-            {/* Confidential Follow-up Notes Log */}
+            {/* Recorded Notes Count (details visible strictly to responsible leaders only) */}
             <div className="space-y-2.5">
               <div className="flex items-center justify-between">
-                <h4 className="text-xs font-black text-slate-800">
-                  الملاحظات المسجلة ({notesCountsByMember[selectedNoteMember.id] || 0})
-                </h4>
-                {!servant.isResponsibleLeader && (
-                  <span className="text-[10px] text-amber-800 bg-amber-50 px-2 py-0.5 rounded-full border border-amber-200 font-bold flex items-center gap-1">
-                    <Lock className="w-2.5 h-2.5" />
-                    <span>للمسؤولين فقط</span>
+                <h4 className="text-xs font-black text-slate-800 flex items-center gap-1.5">
+                  <span>الملاحظات المسجلة</span>
+                  <span className="font-mono text-purple-700 font-black">
+                    ({notesCountsByMember[selectedNoteMember.id] || 0})
                   </span>
-                )}
+                </h4>
               </div>
 
-              {servant.isResponsibleLeader ? (
+              {servant.isResponsibleLeader && (
                 <div className="space-y-2 max-h-56 overflow-y-auto pr-1">
                   {(notesByMemberForLeader[selectedNoteMember.id] || []).length === 0 ? (
                     <p className="text-xs text-slate-400 text-center py-3">
@@ -781,16 +917,6 @@ export const SpecialLinkVisitationPortal: React.FC<SpecialLinkVisitationPortalPr
                       </div>
                     ))
                   )}
-                </div>
-              ) : (
-                <div className="p-3.5 bg-slate-50 rounded-2xl border border-slate-200 text-center space-y-1">
-                  <div className="flex items-center justify-center gap-1.5 text-xs font-bold text-slate-700">
-                    <Lock className="w-3.5 h-3.5 text-slate-500" />
-                    <span>تفاصيل الملاحظات السابقة محفوظة للمسؤولين فقط</span>
-                  </div>
-                  <p className="text-[11px] text-slate-500 leading-relaxed">
-                    كل ملاحظة تضيفها الآن يتم حفظها فوراً باسمك ({servant.displayName}) وتظهر لمتابعة أمين الاجتماع ومسؤول ومدير المجتمع.
-                  </p>
                 </div>
               )}
             </div>

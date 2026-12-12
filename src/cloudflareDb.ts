@@ -6059,6 +6059,8 @@ export async function fetchSpecialVisitationFromCloudflare(): Promise<{
   assignments: any[];
   specialVisitedMembers: Record<string, any>;
   deletedAssignmentIds: string[];
+  visitationNotes?: any[];
+  deletedVisitationNoteIds?: string[];
   mode: 'general' | 'special';
   updatedAt: number;
   modeUpdatedAt: number;
@@ -6083,6 +6085,8 @@ export async function fetchSpecialVisitationFromCloudflare(): Promise<{
         assignments: Array.isArray(body.assignments) ? body.assignments : [],
         specialVisitedMembers: body.specialVisitedMembers && typeof body.specialVisitedMembers === 'object' ? body.specialVisitedMembers : {},
         deletedAssignmentIds: Array.isArray(body.deletedAssignmentIds) ? body.deletedAssignmentIds.map(String) : [],
+        visitationNotes: Array.isArray(body.visitationNotes) ? body.visitationNotes : undefined,
+        deletedVisitationNoteIds: Array.isArray(body.deletedVisitationNoteIds) ? body.deletedVisitationNoteIds.map(String) : undefined,
         mode: body.mode === 'special' ? 'special' : 'general',
         updatedAt: Number(body.updatedAt || 0),
         modeUpdatedAt: Number(body.modeUpdatedAt || 0)

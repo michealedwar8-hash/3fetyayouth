@@ -205,9 +205,17 @@ export const VisitationView: React.FC<VisitationViewProps> = ({
   // 2. Compute youths visited strictly in SPECIAL VISITATION (نظام الافتقاد الخاص فقط - منعزل تماماً عن العام)
   const specialVisitedYouths = React.useMemo(() => {
     const completedInSpecial = new Map<string, { visitedBy: string; visitedAt?: string; assignmentId?: string }>();
+    const addSpecialRecord = (rawId: string, info: { visitedBy: string; visitedAt?: string; assignmentId?: string }) => {
+      if (!rawId) return;
+      completedInSpecial.set(rawId, info);
+      const base = getBaseMemberId(rawId);
+      if (base) completedInSpecial.set(base, info);
+      const bare = base.replace(/^reg_member_/, '');
+      if (bare) completedInSpecial.set(bare, info);
+    };
     Object.entries(specialVisitedMap || {}).forEach(([memberId, rec]) => {
       if (rec && rec.memberId) {
-        completedInSpecial.set(memberId, {
+        addSpecialRecord(memberId, {
           visitedBy: rec.visitedBy || 'أحد الخدام',
           visitedAt: rec.visitedAt,
           assignmentId: rec.assignmentId
@@ -216,8 +224,8 @@ export const VisitationView: React.FC<VisitationViewProps> = ({
     });
     specialAssignments.forEach(asgn => {
       (asgn.completedMemberIds || []).forEach(id => {
-        const details = asgn.completedDetails?.[id];
-        completedInSpecial.set(id, {
+        const details = asgn.completedDetails?.[id] || asgn.completedDetails?.[getBaseMemberId(id)];
+        addSpecialRecord(id, {
           visitedBy: details?.visitedBy || asgn.servantName || 'أحد الخدام',
           visitedAt: details?.visitedAt || asgn.startDate,
           assignmentId: asgn.id
@@ -225,14 +233,20 @@ export const VisitationView: React.FC<VisitationViewProps> = ({
       });
     });
 
+    const findSpecialInfo = (rId: string) => {
+      const base = getBaseMemberId(rId);
+      const bare = base.replace(/^reg_member_/, '');
+      return completedInSpecial.get(rId) || completedInSpecial.get(base) || completedInSpecial.get(bare);
+    };
+
     return registrants
       .filter(r => {
         if (r.role !== 'member' || NON_MEMBER_ROLES.has(r.role)) return false;
         if (r.status === 'cancelled' || r.status === 'blocked') return false;
-        return completedInSpecial.has(r.id);
+        return Boolean(findSpecialInfo(r.id));
       })
       .map(r => {
-        const specialInfo = completedInSpecial.get(r.id);
+        const specialInfo = findSpecialInfo(r.id);
         return {
           ...r,
           visitedBy: specialInfo?.visitedBy || 'أحد الخدام',
@@ -361,12 +375,16 @@ export const VisitationView: React.FC<VisitationViewProps> = ({
     [registrants]
   );
 
-  // O(1) lookup map for visitation notes count per member (eliminates repeated O(N*M) filter calls inside render loops)
+  // O(1) lookup map for visitation notes count per member (matches exact + normalized base/bare IDs)
   const notesCountByMemberId = useMemo(() => {
     const map = new Map<string, number>();
     for (let i = 0; i < visitationNotes.length; i++) {
       const mid = visitationNotes[i]?.memberId;
-      if (mid) map.set(mid, (map.get(mid) || 0) + 1);
+      if (!mid) continue;
+      const base = getBaseMemberId(mid);
+      const bare = base.replace(/^reg_member_/, '');
+      const keys = new Set([mid, base, bare, bare ? `reg_member_${bare}` : ''].filter(Boolean));
+      keys.forEach((k) => map.set(k, (map.get(k) || 0) + 1));
     }
     return map;
   }, [visitationNotes]);
@@ -1672,7 +1690,12 @@ export const VisitationView: React.FC<VisitationViewProps> = ({
                          note.notes.toLowerCase().includes(q);
                 })
                 .map((note) => {
-                  const targetMember = registrants.find(r => r.id === note.memberId);
+                  const noteBase = getBaseMemberId(note.memberId || '');
+                  const noteBare = noteBase.replace(/^reg_member_/, '');
+                  const targetMember = registrants.find(r => {
+                    const rb = getBaseMemberId(r.id || '');
+                    return r.id === note.memberId || rb === noteBase || (noteBare !== '' && rb.replace(/^reg_member_/, '') === noteBare);
+                  });
 
                   return (
                     <div 
@@ -1840,7 +1863,11 @@ export const VisitationView: React.FC<VisitationViewProps> = ({
                 <h4 className="text-xs font-black text-slate-800 flex items-center gap-1.5">
                   <span>سجل المتابعة للحالة</span>
                   <span className="font-mono text-purple-700 font-bold">
-                    ({visitationNotes.filter(n => n.memberId === selectedMemberForNotes.id).length})
+                    ({visitationNotes.filter(n => {
+                      const nb = getBaseMemberId(n.memberId || '');
+                      const sb = getBaseMemberId(selectedMemberForNotes.id || '');
+                      return n.memberId === selectedMemberForNotes.id || nb === sb || nb.replace(/^reg_member_/, '') === sb.replace(/^reg_member_/, '');
+                    }).length})
                   </span>
                 </h4>
 
@@ -1855,13 +1882,21 @@ export const VisitationView: React.FC<VisitationViewProps> = ({
               {isResponsibleLeader ? (
                 // Responsible Leaders can view all notes
                 <div className="space-y-2.5 max-h-60 overflow-y-auto pr-1">
-                  {visitationNotes.filter(n => n.memberId === selectedMemberForNotes.id).length === 0 ? (
+                  {visitationNotes.filter(n => {
+                    const nb = getBaseMemberId(n.memberId || '');
+                    const sb = getBaseMemberId(selectedMemberForNotes.id || '');
+                    return n.memberId === selectedMemberForNotes.id || nb === sb || nb.replace(/^reg_member_/, '') === sb.replace(/^reg_member_/, '');
+                  }).length === 0 ? (
                     <p className="text-xs text-slate-400 text-center py-4">
                       لا توجد ملاحظات سابقة مسجلة لهذا المخدوم بعد.
                     </p>
                   ) : (
                     visitationNotes
-                      .filter(n => n.memberId === selectedMemberForNotes.id)
+                      .filter(n => {
+                        const nb = getBaseMemberId(n.memberId || '');
+                        const sb = getBaseMemberId(selectedMemberForNotes.id || '');
+                        return n.memberId === selectedMemberForNotes.id || nb === sb || nb.replace(/^reg_member_/, '') === sb.replace(/^reg_member_/, '');
+                      })
                       .map((note) => (
                         <div key={note.id} className="bg-slate-50 p-3 rounded-2xl border border-slate-200/70 space-y-1.5">
                           <div className="flex items-center justify-between text-[11px] text-slate-500">

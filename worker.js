@@ -810,9 +810,9 @@ async function validateMembersBeforeKvWrite(env, rawList, nowTs = Date.now(), op
 }
 
 // Reads a single slice: RAM cache -> D1 (primary for non-member slices, zero KV write quota!) -> KV fallback
-async function getRawSliceFromD1(env, sliceKey, fallbackRaw = "[]") {
+async function getRawSliceFromD1(env, sliceKey, fallbackRaw = "[]", bypassCache = false) {
   const now = Date.now();
-  const cached = rawSliceCache.get(sliceKey);
+  const cached = !bypassCache ? rawSliceCache.get(sliceKey) : null;
   if (cached && cached.raw && now - (cached.checkedAt || 0) < 250) {
     return cached.raw;
   }
@@ -902,6 +902,7 @@ async function saveRawSliceToD1(env, sliceKey, rawString, nowTs = Date.now(), op
   }
 
   rawSliceCache.set(sliceKey, { raw: finalRawString, ts: nowTs, checkedAt: Date.now() });
+  cachedAnnouncementsPayload = { version: -1, json: "", checkedAt: 0 };
   const nextVer = bumpEdgeVersion(nowTs);
   let d1Persisted = false;
 
@@ -6421,10 +6422,10 @@ async function handleApiRequest(request, env, url, ctx = /** @type {any} */ (nul
   // ============================================================================
   // SPECIAL VISITATION ASSIGNMENTS, MODE & NOTES ENDPOINTS (100% iPhone / Multi-Device Sync)
   // ============================================================================
-  async function loadSpecialVisitationState() {
+  async function loadSpecialVisitationState(bypassCache = false) {
     const [specRaw, sysRaw] = await Promise.all([
-      getRawSliceFromD1(env, "special_assignments", ""),
-      getRawSliceFromD1(env, "system_bundle", "{}")
+      getRawSliceFromD1(env, "special_assignments", "", bypassCache),
+      getRawSliceFromD1(env, "system_bundle", "{}", bypassCache)
     ]);
     let spec = {};
     let sys = {};
@@ -6534,7 +6535,7 @@ async function handleApiRequest(request, env, url, ctx = /** @type {any} */ (nul
       const roomNs = env.REALTIME_ROOM || env.REALTIME;
       if (roomNs) {
         try {
-          roomNs.get(roomNs.idFromName("main")).rpcBroadcast({
+          await roomNs.get(roomNs.idFromName("main")).rpcBroadcast({
             type: "visitation_mode_live_sync",
             mode: st.mode,
             updatedAt: st.visitationModeUpdatedAt,
@@ -6550,19 +6551,25 @@ async function handleApiRequest(request, env, url, ctx = /** @type {any} */ (nul
   }
 
   if (path === "/api/assignments" && method === "GET") {
-    const st = await loadSpecialVisitationState();
+    const st = await loadSpecialVisitationState(true);
+    const delNotes = new Set(Array.isArray(st.sys?.deletedVisitationNoteIds) ? st.sys.deletedVisitationNoteIds.map(String) : []);
+    const visitationNotes = (Array.isArray(st.sys?.visitationNotes) ? st.sys.visitationNotes : []).filter(
+      (n) => n && n.id && !delNotes.has(String(n.id))
+    );
     return new Response(
       JSON.stringify({
         success: true,
         assignments: st.assignments,
         specialVisitedMembers: st.specialVisitedMembers,
         deletedAssignmentIds: st.deletedAssignmentIds,
+        visitationNotes,
+        deletedVisitationNoteIds: Array.from(delNotes),
         mode: st.mode,
         updatedAt: st.assignmentsUpdatedAt,
         modeUpdatedAt: st.visitationModeUpdatedAt,
         version: currentVersion
       }),
-      { headers: cors }
+      { headers: { ...cors, "Cache-Control": "no-store" } }
     );
   }
 
@@ -6649,13 +6656,13 @@ async function handleApiRequest(request, env, url, ctx = /** @type {any} */ (nul
         st.specialVisitedMembers = b.specialVisitedMembers;
       }
 
-      st.assignmentsUpdatedAt = Math.max(st.assignmentsUpdatedAt, incTs, nowTs);
+      st.assignmentsUpdatedAt = Math.max(Number(st.assignmentsUpdatedAt || 0) + 1, incTs, nowTs);
       const saved = await saveSpecialVisitationState(st, nowTs);
       const roomNs = env.REALTIME_ROOM || env.REALTIME;
       if (roomNs) {
         try {
           const stub = roomNs.get(roomNs.idFromName("main"));
-          stub.rpcBroadcast({
+          await stub.rpcBroadcast({
             type: "assignments_live_sync",
             assignments: saved.assignments,
             specialVisitedMembers: saved.specialVisitedMembers,
@@ -6695,22 +6702,37 @@ async function handleApiRequest(request, env, url, ctx = /** @type {any} */ (nul
       }
       const nowTs = Date.now();
       const nowIso = new Date(nowTs).toISOString();
-      const st = await loadSpecialVisitationState();
+      const st = await loadSpecialVisitationState(true);
       const targetIdx = st.assignments.findIndex((a) => a && a.id === id);
       if (targetIdx < 0) {
         return new Response(JSON.stringify({ success: false, error: "Assignment not found" }), { status: 404, headers: cors });
       }
       const target = { ...st.assignments[targetIdx] };
       const actorServant = String(b?.servantName || target.servantName || "خادم");
+      const mBase = getBaseMemberId(memberId);
+      const mBare = mBase.replace(/^reg_member_/, "");
+      const memberAliases = new Set([memberId, mBase, mBare, mBare ? `reg_member_${mBare}` : ""].filter(Boolean));
       const comp = new Set(Array.isArray(target.completedMemberIds) ? target.completedMemberIds : []);
       const details = { ...(target.completedDetails || {}) };
       const specVisited = { ...(st.specialVisitedMembers || {}) };
+      const currentlyCompleted = Array.from(comp).some((cid) => memberAliases.has(cid) || memberAliases.has(getBaseMemberId(cid)));
+      const desiredCompleted = typeof b?.completed === "boolean" ? b.completed : !currentlyCompleted;
       let isCompleted = false;
-      if (comp.has(memberId)) {
-        comp.delete(memberId);
-        delete details[memberId];
-        delete specVisited[memberId];
+      if (!desiredCompleted) {
+        for (const cid of Array.from(comp)) {
+          if (memberAliases.has(cid) || memberAliases.has(getBaseMemberId(cid))) comp.delete(cid);
+        }
+        for (const k of Object.keys(details)) {
+          if (memberAliases.has(k) || memberAliases.has(getBaseMemberId(k))) delete details[k];
+        }
+        for (const k of Object.keys(specVisited)) {
+          if (memberAliases.has(k) || memberAliases.has(getBaseMemberId(k))) delete specVisited[k];
+        }
+        isCompleted = false;
       } else {
+        for (const cid of Array.from(comp)) {
+          if (memberAliases.has(cid) || memberAliases.has(getBaseMemberId(cid))) comp.delete(cid);
+        }
         comp.add(memberId);
         details[memberId] = { visitedBy: actorServant, visitedAt: nowIso };
         specVisited[memberId] = { memberId, visitedBy: actorServant, visitedAt: nowIso, assignmentId: id };
@@ -6720,15 +6742,16 @@ async function handleApiRequest(request, env, url, ctx = /** @type {any} */ (nul
       target.completedDetails = details;
       st.assignments[targetIdx] = target;
       st.specialVisitedMembers = specVisited;
-      st.assignmentsUpdatedAt = nowTs;
+      st.assignmentsUpdatedAt = Math.max(Number(st.assignmentsUpdatedAt || 0) + 1, nowTs);
       const saved = await saveSpecialVisitationState(st, nowTs);
       const roomNs = env.REALTIME_ROOM || env.REALTIME;
       if (roomNs) {
         try {
-          roomNs.get(roomNs.idFromName("main")).rpcBroadcast({
+          await roomNs.get(roomNs.idFromName("main")).rpcBroadcast({
             type: "assignments_live_sync",
             assignments: saved.assignments,
             specialVisitedMembers: saved.specialVisitedMembers,
+            deletedAssignmentIds: saved.deletedAssignmentIds,
             mode: saved.visitationMode,
             updatedAt: saved.assignmentsUpdatedAt,
             modeUpdatedAt: saved.visitationModeUpdatedAt,
@@ -6737,8 +6760,8 @@ async function handleApiRequest(request, env, url, ctx = /** @type {any} */ (nul
         } catch {}
       }
       return new Response(
-        JSON.stringify({ success: true, isCompleted, assignment: target, assignments: saved.assignments, version: edgeStateVersion }),
-        { headers: cors }
+        JSON.stringify({ success: true, isCompleted, assignment: target, assignments: saved.assignments, specialVisitedMembers: saved.specialVisitedMembers, updatedAt: saved.assignmentsUpdatedAt, version: edgeStateVersion }),
+        { headers: { ...cors, "Cache-Control": "no-store" } }
       );
     });
   }
@@ -6747,15 +6770,15 @@ async function handleApiRequest(request, env, url, ctx = /** @type {any} */ (nul
     return await enqueueWrite(async () => {
       const id = decodeURIComponent(path.replace("/api/assignments/", "").split("/")[0]);
       const nowTs = Date.now();
-      const st = await loadSpecialVisitationState();
+      const st = await loadSpecialVisitationState(true);
       st.deletedAssignmentIds = Array.from(new Set([...(st.deletedAssignmentIds || []), id]));
       st.assignments = (st.assignments || []).filter((a) => a && a.id !== id);
-      st.assignmentsUpdatedAt = nowTs;
+      st.assignmentsUpdatedAt = Math.max(Number(st.assignmentsUpdatedAt || 0) + 1, nowTs);
       const saved = await saveSpecialVisitationState(st, nowTs);
       const roomNs = env.REALTIME_ROOM || env.REALTIME;
       if (roomNs) {
         try {
-          roomNs.get(roomNs.idFromName("main")).rpcBroadcast({
+          await roomNs.get(roomNs.idFromName("main")).rpcBroadcast({
             type: "assignments_live_sync",
             assignments: saved.assignments,
             specialVisitedMembers: saved.specialVisitedMembers,
@@ -6784,7 +6807,7 @@ async function handleApiRequest(request, env, url, ctx = /** @type {any} */ (nul
       const nowTs = Date.now();
       const nowIso = new Date(nowTs).toISOString();
       const actorServant = String(b?.servantName || "خادم");
-      const st = await loadSpecialVisitationState();
+      const st = await loadSpecialVisitationState(true);
       const specVisited = { ...(st.specialVisitedMembers || {}) };
       const curState = Boolean(specVisited[memberId]) || st.assignments.some((a) => Array.isArray(a.completedMemberIds) && a.completedMemberIds.includes(memberId));
       const nextState = typeof b?.isVisited === "boolean" ? b.isVisited : !curState;
@@ -6806,15 +6829,16 @@ async function handleApiRequest(request, env, url, ctx = /** @type {any} */ (nul
         return { ...a, completedMemberIds: Array.from(comp), completedDetails: details };
       });
       st.specialVisitedMembers = specVisited;
-      st.assignmentsUpdatedAt = nowTs;
+      st.assignmentsUpdatedAt = Math.max(Number(st.assignmentsUpdatedAt || 0) + 1, nowTs);
       const saved = await saveSpecialVisitationState(st, nowTs);
       const roomNs = env.REALTIME_ROOM || env.REALTIME;
       if (roomNs) {
         try {
-          roomNs.get(roomNs.idFromName("main")).rpcBroadcast({
+          await roomNs.get(roomNs.idFromName("main")).rpcBroadcast({
             type: "assignments_live_sync",
             assignments: saved.assignments,
             specialVisitedMembers: saved.specialVisitedMembers,
+            deletedAssignmentIds: saved.deletedAssignmentIds,
             mode: saved.visitationMode,
             updatedAt: saved.assignmentsUpdatedAt,
             modeUpdatedAt: saved.visitationModeUpdatedAt,
@@ -6833,7 +6857,7 @@ async function handleApiRequest(request, env, url, ctx = /** @type {any} */ (nul
     return await enqueueWrite(async () => {
       const b = await request.json().catch(() => ({}));
       const nowTs = Date.now();
-      const sysRaw = await getRawSliceFromD1(env, "system_bundle", "{}");
+      const sysRaw = await getRawSliceFromD1(env, "system_bundle", "{}", true);
       let sys = {};
       try { sys = JSON.parse(sysRaw) || {}; } catch {}
       const delSet = new Set(Array.isArray(sys.deletedVisitationNoteIds) ? sys.deletedVisitationNoteIds : []);
@@ -6852,7 +6876,7 @@ async function handleApiRequest(request, env, url, ctx = /** @type {any} */ (nul
       const roomNs = env.REALTIME_ROOM || env.REALTIME;
       if (roomNs) {
         try {
-          roomNs.get(roomNs.idFromName("main")).rpcBroadcast({
+          await roomNs.get(roomNs.idFromName("main")).rpcBroadcast({
             type: "visitation_notes_sync",
             visitationNotes: sys.visitationNotes,
             deletedVisitationNoteIds: sys.deletedVisitationNoteIds,
@@ -6868,7 +6892,7 @@ async function handleApiRequest(request, env, url, ctx = /** @type {any} */ (nul
     return await enqueueWrite(async () => {
       const noteId = decodeURIComponent(path.replace("/api/visitation-notes/", "").split("/")[0]);
       const nowTs = Date.now();
-      const sysRaw = await getRawSliceFromD1(env, "system_bundle", "{}");
+      const sysRaw = await getRawSliceFromD1(env, "system_bundle", "{}", true);
       let sys = {};
       try { sys = JSON.parse(sysRaw) || {}; } catch {}
       const delSet = new Set(Array.isArray(sys.deletedVisitationNoteIds) ? sys.deletedVisitationNoteIds : []);
@@ -6879,7 +6903,7 @@ async function handleApiRequest(request, env, url, ctx = /** @type {any} */ (nul
       const roomNs = env.REALTIME_ROOM || env.REALTIME;
       if (roomNs) {
         try {
-          roomNs.get(roomNs.idFromName("main")).rpcBroadcast({
+          await roomNs.get(roomNs.idFromName("main")).rpcBroadcast({
             type: "visitation_notes_sync",
             visitationNotes: sys.visitationNotes,
             deletedVisitationNoteIds: sys.deletedVisitationNoteIds,
@@ -7401,7 +7425,7 @@ async function handleApiRequest(request, env, url, ctx = /** @type {any} */ (nul
     if (!cleanToken || cleanToken.length < 8) {
       return { ok: false, status: 404, code: "INVALID_TOKEN", error: "رابط التكليف غير صالح أو منتهي الصلاحية." };
     }
-    const st = await loadSpecialVisitationState();
+    const st = await loadSpecialVisitationState(true);
     if (st.mode !== "special") {
       return { ok: false, status: 404, code: "MODE_GENERAL", error: "تم إيقاف نظام الافتقاد الخاص أو إلغاء التكليفات الحالية." };
     }
@@ -7478,15 +7502,28 @@ async function handleApiRequest(request, env, url, ctx = /** @type {any} */ (nul
     const allNotes = (Array.isArray(st.sys?.visitationNotes) ? st.sys.visitationNotes : []).filter(
       (n) => n && n.id && !delNotes.has(n.id)
     );
-    const assignedMemberIdLookup = new Set(assignedMembers.map((m) => m.id));
+    const assignedCanonicalByKey = new Map();
+    assignedMembers.forEach((m) => {
+      const b = getBaseMemberId(m.id);
+      const bare = b.replace(/^reg_member_/, "");
+      assignedCanonicalByKey.set(m.id, m.id);
+      if (b) assignedCanonicalByKey.set(b, m.id);
+      if (bare) assignedCanonicalByKey.set(bare, m.id);
+    });
     const notesCountsByMember = {};
     const notesByMemberForLeader = {};
     allNotes.forEach((n) => {
-      if (!assignedMemberIdLookup.has(n.memberId)) return;
-      notesCountsByMember[n.memberId] = (notesCountsByMember[n.memberId] || 0) + 1;
+      const nb = getBaseMemberId(n.memberId || "");
+      const nBare = nb.replace(/^reg_member_/, "");
+      const canonicalId =
+        assignedCanonicalByKey.get(n.memberId) ||
+        assignedCanonicalByKey.get(nb) ||
+        assignedCanonicalByKey.get(nBare);
+      if (!canonicalId) return;
+      notesCountsByMember[canonicalId] = (notesCountsByMember[canonicalId] || 0) + 1;
       if (isResponsibleLeader) {
-        if (!notesByMemberForLeader[n.memberId]) notesByMemberForLeader[n.memberId] = [];
-        notesByMemberForLeader[n.memberId].push(n);
+        if (!notesByMemberForLeader[canonicalId]) notesByMemberForLeader[canonicalId] = [];
+        notesByMemberForLeader[canonicalId].push(n);
       }
     });
 
@@ -7547,10 +7584,20 @@ async function handleApiRequest(request, env, url, ctx = /** @type {any} */ (nul
           { status: resolved.status || 404, headers: cors }
         );
       }
-      const targetMember = resolved.members.find((m) => m.id === memberId);
+      const reqBase = getBaseMemberId(memberId);
+      const reqBare = reqBase.replace(/^reg_member_/, "");
+      const targetMember = resolved.members.find((m) => {
+        const mb = getBaseMemberId(m.id);
+        return m.id === memberId || mb === reqBase || mb.replace(/^reg_member_/, "") === reqBare;
+      });
       if (!targetMember) {
         return new Response(JSON.stringify({ success: false, error: "هذا المخدوم غير مدرج في تكليفك الحالي" }), { status: 403, headers: cors });
       }
+      const canonicalMemberId = targetMember.id;
+      const mBase = getBaseMemberId(canonicalMemberId);
+      const mBare = mBase.replace(/^reg_member_/, "");
+      const memberAliases = new Set([canonicalMemberId, memberId, mBase, mBare, mBare ? `reg_member_${mBare}` : ""].filter(Boolean));
+
       const nowTs = Date.now();
       const nowIso = new Date(nowTs).toISOString();
       const st = resolved.st;
@@ -7559,30 +7606,44 @@ async function handleApiRequest(request, env, url, ctx = /** @type {any} */ (nul
       const comp = new Set(Array.isArray(target.completedMemberIds) ? target.completedMemberIds : []);
       const details = { ...(target.completedDetails || {}) };
       const specVisited = { ...(st.specialVisitedMembers || {}) };
+      const currentlyCompleted = Array.from(comp).some((cid) => memberAliases.has(cid) || memberAliases.has(getBaseMemberId(cid)));
+      const desiredCompleted = typeof b?.completed === "boolean" ? b.completed : !currentlyCompleted;
       let isCompleted = false;
-      if (comp.has(memberId)) {
-        comp.delete(memberId);
-        delete details[memberId];
-        delete specVisited[memberId];
+      if (!desiredCompleted) {
+        for (const cid of Array.from(comp)) {
+          if (memberAliases.has(cid) || memberAliases.has(getBaseMemberId(cid))) comp.delete(cid);
+        }
+        for (const k of Object.keys(details)) {
+          if (memberAliases.has(k) || memberAliases.has(getBaseMemberId(k))) delete details[k];
+        }
+        for (const k of Object.keys(specVisited)) {
+          if (memberAliases.has(k) || memberAliases.has(getBaseMemberId(k))) delete specVisited[k];
+        }
+        isCompleted = false;
       } else {
-        comp.add(memberId);
-        details[memberId] = { visitedBy: actorServant, visitedAt: nowIso };
-        specVisited[memberId] = { memberId, visitedBy: actorServant, visitedAt: nowIso, assignmentId: target.id };
+        for (const cid of Array.from(comp)) {
+          if (memberAliases.has(cid) || memberAliases.has(getBaseMemberId(cid))) comp.delete(cid);
+        }
+        comp.add(canonicalMemberId);
+        details[canonicalMemberId] = { visitedBy: actorServant, visitedAt: nowIso };
+        specVisited[canonicalMemberId] = { memberId: canonicalMemberId, visitedBy: actorServant, visitedAt: nowIso, assignmentId: target.id };
         isCompleted = true;
       }
       target.completedMemberIds = Array.from(comp);
       target.completedDetails = details;
       st.assignments[resolved.targetIdx] = target;
       st.specialVisitedMembers = specVisited;
-      st.assignmentsUpdatedAt = nowTs;
+      st.assignmentsUpdatedAt = Math.max(Number(st.assignmentsUpdatedAt || 0) + 1, nowTs);
       const saved = await saveSpecialVisitationState(st, nowTs);
       const roomNs = env.REALTIME_ROOM || env.REALTIME;
       if (roomNs) {
         try {
-          roomNs.get(roomNs.idFromName("main")).rpcBroadcast({
+          await roomNs.get(roomNs.idFromName("main")).rpcBroadcast({
             type: "assignments_live_sync",
+            source: "special_link",
             assignments: saved.assignments,
             specialVisitedMembers: saved.specialVisitedMembers,
+            deletedAssignmentIds: saved.deletedAssignmentIds,
             mode: saved.visitationMode,
             updatedAt: saved.assignmentsUpdatedAt,
             modeUpdatedAt: saved.visitationModeUpdatedAt,
@@ -7591,8 +7652,18 @@ async function handleApiRequest(request, env, url, ctx = /** @type {any} */ (nul
         } catch {}
       }
       return new Response(
-        JSON.stringify({ success: true, isCompleted, assignment: target, version: edgeStateVersion }),
-        { headers: cors }
+        JSON.stringify({
+          success: true,
+          isCompleted,
+          assignment: target,
+          assignments: saved.assignments,
+          specialVisitedMembers: saved.specialVisitedMembers,
+          mode: saved.visitationMode,
+          updatedAt: saved.assignmentsUpdatedAt,
+          modeUpdatedAt: saved.visitationModeUpdatedAt,
+          version: edgeStateVersion
+        }),
+        { headers: { ...cors, "Cache-Control": "no-store" } }
       );
     });
   }
@@ -7603,6 +7674,7 @@ async function handleApiRequest(request, env, url, ctx = /** @type {any} */ (nul
       const b = await request.json().catch(() => ({}));
       const memberId = String(b?.memberId || "").trim();
       const noteText = String(b?.notes || "").trim().slice(0, 2000);
+      const clientNoteId = typeof b?.noteId === "string" && b.noteId.trim() ? b.noteId.trim() : "";
       if (!memberId || !noteText) {
         return new Response(JSON.stringify({ success: false, error: "memberId والملاحظة مطلوبان" }), { status: 400, headers: cors });
       }
@@ -7613,7 +7685,12 @@ async function handleApiRequest(request, env, url, ctx = /** @type {any} */ (nul
           { status: resolved.status || 404, headers: cors }
         );
       }
-      const targetMember = resolved.members.find((m) => m.id === memberId);
+      const reqBase = getBaseMemberId(memberId);
+      const reqBare = reqBase.replace(/^reg_member_/, "");
+      const targetMember = resolved.members.find((m) => {
+        const mb = getBaseMemberId(m.id);
+        return m.id === memberId || mb === reqBase || mb.replace(/^reg_member_/, "") === reqBare;
+      });
       if (!targetMember) {
         return new Response(JSON.stringify({ success: false, error: "هذا المخدوم غير مدرج في تكليفك الحالي" }), { status: 403, headers: cors });
       }
@@ -7622,8 +7699,9 @@ async function handleApiRequest(request, env, url, ctx = /** @type {any} */ (nul
       const sys = { ...(resolved.st.sys && typeof resolved.st.sys === "object" ? resolved.st.sys : {}) };
       const delSet = new Set(Array.isArray(sys.deletedVisitationNoteIds) ? sys.deletedVisitationNoteIds : []);
       const existingNotes = (Array.isArray(sys.visitationNotes) ? sys.visitationNotes : []).filter((n) => n && n.id && !delSet.has(n.id));
-      const newNote = {
-        id: `vnote_${nowTs}_${Math.random().toString(36).substring(2, 7)}`,
+      const existingDup = clientNoteId ? existingNotes.find((n) => n && n.id === clientNoteId) : null;
+      const newNote = existingDup || {
+        id: clientNoteId || `vnote_${nowTs}_${Math.random().toString(36).substring(2, 7)}`,
         memberId: targetMember.id,
         memberName: targetMember.fullName,
         authorName: resolved.servant.displayName || resolved.servant.fullName,
@@ -7631,15 +7709,18 @@ async function handleApiRequest(request, env, url, ctx = /** @type {any} */ (nul
         notes: noteText,
         createdAt: nowIso
       };
-      existingNotes.unshift(newNote);
+      if (!existingDup) {
+        existingNotes.unshift(newNote);
+      }
       sys.visitationNotes = existingNotes;
       sys.deletedVisitationNoteIds = Array.from(delSet);
       await saveRawSliceToD1(env, "system_bundle", JSON.stringify(sys), nowTs);
       const roomNs = env.REALTIME_ROOM || env.REALTIME;
       if (roomNs) {
         try {
-          roomNs.get(roomNs.idFromName("main")).rpcBroadcast({
+          await roomNs.get(roomNs.idFromName("main")).rpcBroadcast({
             type: "visitation_notes_sync",
+            source: "special_link",
             targetMemberId: targetMember.id,
             visitationNotes: sys.visitationNotes,
             deletedVisitationNoteIds: sys.deletedVisitationNoteIds,
@@ -7647,18 +7728,24 @@ async function handleApiRequest(request, env, url, ctx = /** @type {any} */ (nul
           });
         } catch {}
       }
-      const memberNotesCount = sys.visitationNotes.filter((n) => n && n.memberId === targetMember.id).length;
+      const tBase = getBaseMemberId(targetMember.id);
+      const tBare = tBase.replace(/^reg_member_/, "");
+      const memberNotes = sys.visitationNotes.filter((n) => {
+        if (!n) return false;
+        const nb = getBaseMemberId(n.memberId || "");
+        return n.memberId === targetMember.id || nb === tBase || nb.replace(/^reg_member_/, "") === tBare;
+      });
       return new Response(
         JSON.stringify({
           success: true,
           note: newNote,
-          notesCount: memberNotesCount,
-          leaderNotes: resolved.servant.isResponsibleLeader
-            ? sys.visitationNotes.filter((n) => n && n.memberId === targetMember.id)
-            : undefined,
+          notesCount: memberNotes.length,
+          visitationNotes: sys.visitationNotes,
+          deletedVisitationNoteIds: sys.deletedVisitationNoteIds,
+          leaderNotes: resolved.servant.isResponsibleLeader ? memberNotes : undefined,
           version: edgeStateVersion
         }),
-        { headers: cors }
+        { headers: { ...cors, "Cache-Control": "no-store" } }
       );
     });
   }
