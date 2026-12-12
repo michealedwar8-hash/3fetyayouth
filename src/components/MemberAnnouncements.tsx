@@ -94,6 +94,11 @@ export const MemberAnnouncements: React.FC<MemberAnnouncementsProps> = ({
       loadAnnouncements(true);
     });
 
+    const handleAnnouncementsUpdatedEvent = () => {
+      loadAnnouncements(false);
+    };
+    window.addEventListener('three_youths_announcements_updated', handleAnnouncementsUpdatedEvent);
+
     const unsubPush = oneSignalService.subscribePushState(() => {
       setPushEnabled(oneSignalService.isPushEnabled());
       if (notificationService.isSupported()) {
@@ -126,6 +131,7 @@ export const MemberAnnouncements: React.FC<MemberAnnouncementsProps> = ({
       if (pollTimer) clearTimeout(pollTimer);
       unsub();
       unsubPush();
+      window.removeEventListener('three_youths_announcements_updated', handleAnnouncementsUpdatedEvent);
     };
   }, [member.id, member.fullName, member.role, member.gender, member.uniqueCode]);
 
@@ -417,28 +423,39 @@ export const MemberAnnouncements: React.FC<MemberAnnouncementsProps> = ({
                   </div>
                 </div>
 
-                {/* Personalized Announcement Message Content + Optional Attached Image */}
-                <div className="my-3 space-y-2.5">
-                  <div className="bg-white p-3.5 sm:p-4 rounded-2xl border border-blue-100 shadow-2xs">
-                    <p className="text-xs sm:text-sm text-slate-800 leading-relaxed font-semibold whitespace-pre-wrap font-['Cairo',sans-serif]">
-                      {personalizedText}
-                    </p>
-                  </div>
-
-                  {announcement.imageUrl && announcement.imageUrl.trim() !== '' && (
-                    <div
-                      onClick={() => setExpandedImage(announcement.imageUrl!)}
-                      className="relative group/img rounded-2xl overflow-hidden border border-blue-200 bg-slate-950/5 max-h-80 flex items-center justify-center cursor-pointer"
-                    >
-                      <img
-                        src={announcement.imageUrl}
-                        alt={announcement.title || 'صورة الإعلان'}
-                        className="max-h-80 w-full object-cover transition duration-300 group-hover/img:scale-[1.01]"
-                      />
-                      <div className="absolute bottom-2.5 left-2.5 px-2.5 py-1 rounded-xl bg-slate-900/75 backdrop-blur-xs text-white text-[11px] font-bold flex items-center gap-1.5 shadow-md">
-                        <Maximize2 className="w-3.5 h-3.5 text-cyan-300" />
-                        <span>تكبير الصورة</span>
+                {/* Unified Announcement Media + Caption Card (Image on top + Text as Media Caption in ONE single bubble) */}
+                <div className="my-3">
+                  {announcement.imageUrl &&
+                  announcement.imageUrl.trim() !== '' &&
+                  !announcement.imageUrl.startsWith('__D1_ANN_IMAGE_REF__:') ? (
+                    <div className="rounded-2xl overflow-hidden border border-blue-200 bg-white shadow-2xs">
+                      <div
+                        onClick={() => setExpandedImage(announcement.imageUrl!)}
+                        className="relative group/img bg-slate-100/80 max-h-96 flex items-center justify-center cursor-pointer border-b border-blue-100"
+                      >
+                        <img
+                          src={announcement.imageUrl}
+                          alt={announcement.title || 'صورة الإعلان'}
+                          className="max-h-96 w-full object-contain transition duration-300 group-hover/img:scale-[1.01]"
+                        />
+                        <div className="absolute bottom-2.5 left-2.5 px-2.5 py-1 rounded-xl bg-slate-900/75 backdrop-blur-xs text-white text-[11px] font-bold flex items-center gap-1.5 shadow-md">
+                          <Maximize2 className="w-3.5 h-3.5 text-cyan-300" />
+                          <span>تكبير الصورة</span>
+                        </div>
                       </div>
+                      {personalizedText && personalizedText.trim() !== '' && (
+                        <div className="p-3.5 sm:p-4 bg-white">
+                          <p className="text-xs sm:text-sm text-slate-800 leading-relaxed font-semibold whitespace-pre-wrap font-['Cairo',sans-serif]">
+                            {personalizedText}
+                          </p>
+                        </div>
+                      )}
+                    </div>
+                  ) : (
+                    <div className="bg-white p-3.5 sm:p-4 rounded-2xl border border-blue-100 shadow-2xs">
+                      <p className="text-xs sm:text-sm text-slate-800 leading-relaxed font-semibold whitespace-pre-wrap font-['Cairo',sans-serif]">
+                        {personalizedText}
+                      </p>
                     </div>
                   )}
                 </div>

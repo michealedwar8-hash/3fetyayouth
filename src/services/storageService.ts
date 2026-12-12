@@ -29,6 +29,8 @@ import {
   fetchD1PhotoLazy,
   getCachedD1AnnouncementImage,
   setCachedD1AnnouncementImage,
+  fetchD1AnnouncementImageLazy,
+  pushAnnouncementImageToCloudflareD1,
   pushStateSliceToCloudflareD1,
   isCloudflareRealtimeConnected,
   fetchMembers as fetchCloudflareMembers,
@@ -2873,6 +2875,82 @@ function notifySyncListeners() {
   }, 32);
 }
 
+function isRealAnnouncementImageUrl(val?: string | null): boolean {
+  if (typeof val !== 'string') return false;
+  const trimmed = val.trim();
+  if (!trimmed || trimmed.startsWith('__D1_ANN_IMAGE_REF__:')) return false;
+  return (
+    trimmed.startsWith('data:image/') ||
+    trimmed.startsWith('http://') ||
+    trimmed.startsWith('https://') ||
+    trimmed.startsWith('/')
+  );
+}
+
+function pickBestAnnouncementImageUrl(
+  annId: string,
+  incomingImg?: string | null,
+  existingImg?: string | null
+): string | undefined {
+  if (typeof incomingImg === 'string' && isRealAnnouncementImageUrl(incomingImg)) {
+    if (incomingImg.startsWith('data:')) {
+      setCachedD1AnnouncementImage(annId, incomingImg);
+    }
+    return incomingImg;
+  }
+  if (typeof existingImg === 'string' && isRealAnnouncementImageUrl(existingImg)) {
+    if (existingImg.startsWith('data:')) {
+      setCachedD1AnnouncementImage(annId, existingImg);
+    }
+    return existingImg;
+  }
+  const cached = getCachedD1AnnouncementImage(annId);
+  if (cached) return cached;
+
+  const refCandidate =
+    (typeof incomingImg === 'string' && incomingImg.startsWith('__D1_ANN_IMAGE_REF__:')
+      ? incomingImg
+      : undefined) ||
+    (typeof existingImg === 'string' && existingImg.startsWith('__D1_ANN_IMAGE_REF__:')
+      ? existingImg
+      : undefined);
+
+  if (refCandidate) {
+    const refId = refCandidate.replace('__D1_ANN_IMAGE_REF__:', '').trim();
+    const cachedByRef = getCachedD1AnnouncementImage(refId);
+    if (cachedByRef) return cachedByRef;
+    fetchD1AnnouncementImageLazy(refId);
+    return `__D1_ANN_IMAGE_REF__:${refId}`;
+  }
+  return undefined;
+}
+
+function resolveAnnouncementImageForDisplay(
+  annId: string,
+  rawImg?: string | null
+): string | undefined {
+  if (typeof rawImg === 'string' && isRealAnnouncementImageUrl(rawImg)) {
+    if (rawImg.startsWith('data:')) {
+      setCachedD1AnnouncementImage(annId, rawImg);
+    }
+    return rawImg;
+  }
+  if (typeof rawImg === 'string' && rawImg.startsWith('__D1_ANN_IMAGE_REF__:')) {
+    const refId = rawImg.replace('__D1_ANN_IMAGE_REF__:', '').trim();
+    const cachedByRef = getCachedD1AnnouncementImage(refId);
+    if (cachedByRef) return cachedByRef;
+    fetchD1AnnouncementImageLazy(refId);
+    return undefined;
+  }
+  return getCachedD1AnnouncementImage(annId) || undefined;
+}
+
+if (typeof window !== 'undefined') {
+  window.addEventListener('three_youths_announcements_updated', () => {
+    notifySyncListeners();
+  });
+}
+
 // Zero Mock/Seed Data: Initial state is strictly empty [] until fetched live from Cloudflare D1
 const SAMPLE_KAHOOT_QUIZZES: KahootQuiz[] = [];
 
@@ -4287,7 +4365,7 @@ function startServerSSE(): void {
               return {
                 ...existing,
                 ...incoming,
-                imageUrl: incoming.imageUrl || existing.imageUrl,
+                imageUrl: pickBestAnnouncementImageUrl(incoming.id, incoming.imageUrl, existing.imageUrl),
                 targetUserId: incoming.targetUserId || existing.targetUserId,
                 targetMemberName: incoming.targetMemberName || existing.targetMemberName,
                 targetServantName: incoming.targetServantName || existing.targetServantName,
@@ -4943,21 +5021,23 @@ function startCloudflareRealtime(): void {
           const incomingAnn = msg.announcement as Announcement;
           const delSet = storageService.getDeletedAnnouncementIds();
           if (incomingAnn.id && !delSet.has(incomingAnn.id)) {
-            if (incomingAnn.imageUrl && incomingAnn.imageUrl.startsWith('data:')) {
-              setCachedD1AnnouncementImage(incomingAnn.id, incomingAnn.imageUrl);
-            } else if (
-              incomingAnn.imageUrl &&
-              incomingAnn.imageUrl.startsWith('__D1_ANN_IMAGE_REF__:')
-            ) {
-              const refId = incomingAnn.imageUrl.replace('__D1_ANN_IMAGE_REF__:', '').trim();
-              incomingAnn.imageUrl = getCachedD1AnnouncementImage(refId) || undefined;
-            }
             const list = storageService.getAnnouncements();
             const existsIdx = list.findIndex((a) => a.id === incomingAnn.id);
+            const existing = existsIdx >= 0 ? list[existsIdx] : undefined;
+            const resolvedImg = pickBestAnnouncementImageUrl(
+              incomingAnn.id,
+              incomingAnn.imageUrl,
+              existing?.imageUrl
+            );
+            const mergedAnn: Announcement = {
+              ...(existing || {}),
+              ...incomingAnn,
+              imageUrl: resolvedImg,
+            };
             if (existsIdx >= 0) {
-              list[existsIdx] = { ...list[existsIdx], ...incomingAnn };
+              list[existsIdx] = mergedAnn;
             } else {
-              list.unshift(incomingAnn);
+              list.unshift(mergedAnn);
             }
             safeStorage.setItem(ANNOUNCEMENTS_STORAGE_KEY, JSON.stringify(list));
             notifySyncListeners();
@@ -6542,7 +6622,7 @@ export const storageService = {
                 map.set(sa.id, {
                   ...(existing || {}),
                   ...sa,
-                  imageUrl: sa.imageUrl || existing?.imageUrl,
+                  imageUrl: pickBestAnnouncementImageUrl(sa.id, sa.imageUrl, existing?.imageUrl),
                   targetUserId: sa.targetUserId || existing?.targetUserId,
                   targetMemberName: sa.targetMemberName || existing?.targetMemberName,
                   targetServantName: sa.targetServantName || existing?.targetServantName,
@@ -7395,7 +7475,7 @@ export const storageService = {
                 map.set(sa.id, {
                   ...(existing || {}),
                   ...sa,
-                  imageUrl: sa.imageUrl || existing?.imageUrl,
+                  imageUrl: pickBestAnnouncementImageUrl(sa.id, sa.imageUrl, existing?.imageUrl),
                   targetUserId: sa.targetUserId || existing?.targetUserId,
                   targetMemberName: sa.targetMemberName || existing?.targetMemberName,
                   targetServantName: sa.targetServantName || existing?.targetServantName,
@@ -13130,6 +13210,7 @@ export const storageService = {
         )
         .map(a => ({
           ...a,
+          imageUrl: resolveAnnouncementImageForDisplay(a.id, a.imageUrl),
           authorName: a.authorName || a.senderName || 'خادم الاجتماع',
           priority: a.priority || 'normal',
           reactions: a.reactions || {},
@@ -13160,9 +13241,15 @@ export const storageService = {
             if (!cloudItem || !cloudItem.id || delSet.has(cloudItem.id)) continue;
             const prev = byId.get(cloudItem.id);
             const mergedViewers = Array.isArray(cloudItem.viewers) ? cloudItem.viewers : (prev?.viewers || []);
+            const bestImg = pickBestAnnouncementImageUrl(
+              cloudItem.id,
+              cloudItem.imageUrl,
+              prev?.imageUrl
+            );
             byId.set(cloudItem.id, {
               ...(prev || {}),
               ...cloudItem,
+              imageUrl: bestImg,
               authorName: cloudItem.authorName || prev?.authorName || prev?.senderName || 'خادم الاجتماع',
               senderName: cloudItem.senderName || cloudItem.authorName || prev?.senderName || 'خادم الاجتماع',
               senderRole: cloudItem.senderRole || prev?.senderRole || 'servant',
@@ -13199,6 +13286,9 @@ export const storageService = {
       reactions: announcement.reactions || {},
       viewers: Array.isArray(announcement.viewers) ? announcement.viewers : [],
     };
+    if (typeof normalized.imageUrl === 'string' && isRealAnnouncementImageUrl(normalized.imageUrl) && normalized.imageUrl.startsWith('data:')) {
+      setCachedD1AnnouncementImage(normalized.id, normalized.imageUrl);
+    }
     const idx = list.findIndex(a => a.id === normalized.id);
     if (idx >= 0) {
       list[idx] = { ...list[idx], ...normalized };
@@ -13212,6 +13302,8 @@ export const storageService = {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ newAnnouncement: normalized, announcements: list })
     }).catch(() => {});
+
+    syncAnnouncementsSliceToCloudflareD1(list, normalized).catch(() => {});
 
     try {
       await fetch('/api/push-notification', {
@@ -13294,27 +13386,44 @@ export const storageService = {
       reactions: {},
       viewers: []
     };
+    if (typeof newAnn.imageUrl === 'string' && isRealAnnouncementImageUrl(newAnn.imageUrl) && newAnn.imageUrl.startsWith('data:')) {
+      setCachedD1AnnouncementImage(newAnn.id, newAnn.imageUrl);
+    }
     list.unshift(newAnn);
     safeStorage.setItem(ANNOUNCEMENTS_STORAGE_KEY, JSON.stringify(list));
 
-    // Sync immediately to Central Server & Cloudflare D1 + Durable Objects WebSocket so all makhdomeen screens receive it in 0ms
+    // Sync immediately to Central Server & Cloudflare D1 + Durable Objects WebSocket so all makhdomeen screens receive text + image reliably
     fetch('/api/announcements', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ newAnnouncement: newAnn, announcements: list })
     }).catch(() => {});
 
-    syncAnnouncementsSliceToCloudflareD1(list, newAnn).catch(() => {});
-    broadcastCloudflareRealtime({
-      type: 'announcement_live_sync',
-      announcement: {
-        ...newAnn,
-        imageUrl:
-          newAnn.imageUrl && newAnn.imageUrl.startsWith('data:')
-            ? `__D1_ANN_IMAGE_REF__:${newAnn.id}`
-            : newAnn.imageUrl,
-      },
-    });
+    const broadcastAnnPayload = () => {
+      broadcastCloudflareRealtime({
+        type: 'announcement_live_sync',
+        announcement: {
+          ...newAnn,
+          imageUrl:
+            newAnn.imageUrl && newAnn.imageUrl.startsWith('data:')
+              ? `__D1_ANN_IMAGE_REF__:${newAnn.id}`
+              : newAnn.imageUrl,
+        },
+      });
+    };
+
+    // Upload image to Cloudflare R2/D1 FIRST before broadcasting the WebSocket ref so receiving devices never hit a 404 race condition
+    if (typeof newAnn.imageUrl === 'string' && isRealAnnouncementImageUrl(newAnn.imageUrl) && newAnn.imageUrl.startsWith('data:')) {
+      pushAnnouncementImageToCloudflareD1(newAnn.id, newAnn.imageUrl)
+        .catch(() => {})
+        .finally(() => {
+          syncAnnouncementsSliceToCloudflareD1(list, newAnn).catch(() => {});
+          broadcastAnnPayload();
+        });
+    } else {
+      syncAnnouncementsSliceToCloudflareD1(list, newAnn).catch(() => {});
+      broadcastAnnPayload();
+    }
 
     // Also sync to Web Push & Cloud Announcements Hub
     fetch('/api/push-notification', {

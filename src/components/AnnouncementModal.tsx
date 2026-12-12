@@ -154,7 +154,9 @@ export const AnnouncementModal: React.FC<AnnouncementModalProps> = ({
         </div>
 
         {/* Announcement Image if provided (WhatsApp Style Expandable) */}
-        {announcement.imageUrl && announcement.imageUrl.trim() !== '' && (
+        {announcement.imageUrl &&
+          announcement.imageUrl.trim() !== '' &&
+          !announcement.imageUrl.startsWith('__D1_ANN_IMAGE_REF__:') && (
           <div 
             onClick={() => setIsImageZoomed(true)}
             className="relative w-full max-h-80 overflow-hidden bg-slate-950 border-b border-slate-100 cursor-pointer group"

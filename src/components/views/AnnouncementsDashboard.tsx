@@ -181,27 +181,50 @@ const REACTION_EMOJIS = ['❤️', '🙏', '🕊️', '👍', '🎉', '🔥'];
 function compressImageDataUrl(
   dataUrl: string,
   maxWidth = 900,
-  quality = 0.82
+  quality = 0.82,
+  maxBytes = 140_000
 ): Promise<string> {
   return new Promise((resolve, reject) => {
     const img = new Image();
     img.onload = () => {
-      const canvas = document.createElement('canvas');
-      let w = img.width;
-      let h = img.height;
-      if (w > maxWidth) {
-        h = Math.round((h * maxWidth) / w);
-        w = maxWidth;
+      const render = (targetMaxWidth: number, targetQuality: number): string => {
+        const canvas = document.createElement('canvas');
+        let w = img.width;
+        let h = img.height;
+        if (w > targetMaxWidth) {
+          h = Math.max(1, Math.round((h * targetMaxWidth) / w));
+          w = targetMaxWidth;
+        }
+        if (h > targetMaxWidth * 1.6) {
+          const maxH = Math.round(targetMaxWidth * 1.6);
+          w = Math.max(1, Math.round((w * maxH) / h));
+          h = maxH;
+        }
+        canvas.width = w;
+        canvas.height = h;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) return dataUrl;
+        // Fill white background so transparent PNGs never turn black in JPEG
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(0, 0, w, h);
+        ctx.drawImage(img, 0, 0, w, h);
+        return canvas.toDataURL('image/jpeg', targetQuality);
+      };
+
+      let out = render(maxWidth, quality);
+      if (maxBytes > 0 && out.length > maxBytes) {
+        const steps: Array<[number, number]> = [
+          [Math.min(maxWidth, 800), 0.72],
+          [Math.min(maxWidth, 680), 0.65],
+          [Math.min(maxWidth, 560), 0.58],
+          [Math.min(maxWidth, 480), 0.5],
+        ];
+        for (const [sw, sq] of steps) {
+          out = render(sw, sq);
+          if (out.length <= maxBytes) break;
+        }
       }
-      canvas.width = w;
-      canvas.height = h;
-      const ctx = canvas.getContext('2d');
-      if (!ctx) {
-        resolve(dataUrl);
-        return;
-      }
-      ctx.drawImage(img, 0, 0, w, h);
-      resolve(canvas.toDataURL('image/jpeg', quality));
+      resolve(out);
     };
     img.onerror = reject;
     img.src = dataUrl;
@@ -596,8 +619,9 @@ export const AnnouncementsDashboard: React.FC<AnnouncementsDashboardProps> = ({
       !waStatus?.connected ||
       waStatus.isSending ||
       isSendingWhatsApp ||
+      isCompressingImage ||
       targetWhatsAppUsers.length === 0 ||
-      !content.trim()
+      (!content.trim() && !imageUrl)
     ) {
       return;
     }
@@ -608,21 +632,40 @@ export const AnnouncementsDashboard: React.FC<AnnouncementsDashboardProps> = ({
     const countryCodeToUse =
       waStatus.settings.countryCode?.trim() || waCountryCode.trim() || '249';
 
+    // Ensure attached image is compact enough (< ~72KB) to pass even default Express JSON limits on localhost:3001
+    let waImageToSend: string | undefined = undefined;
+    if (imageUrl && imageUrl.trim() !== '') {
+      if (imageUrl.startsWith('data:image/')) {
+        try {
+          waImageToSend =
+            imageUrl.length > 72_000
+              ? await compressImageDataUrl(imageUrl, 760, 0.72, 72_000)
+              : imageUrl;
+        } catch {
+          waImageToSend = imageUrl;
+        }
+      } else {
+        waImageToSend = imageUrl.trim();
+      }
+    }
+
     const res = await localWhatsAppService.sendBulk({
       users: targetWhatsAppUsers,
       template: normalizedWhatsAppTemplate,
       countryCode: countryCodeToUse,
       sendContactCard: waSendContactCard,
+      imageUrl: waImageToSend,
     });
 
     setIsSendingWhatsApp(false);
 
     if (res.ok) {
       setWaStatus((prev) => (prev ? { ...prev, isSending: true } : prev));
+      const withImgSuffix = waImageToSend ? ' (مع الصورة المرفقة)' : '';
       const msg =
         targetAudience === 'specific_person' && selectedTargetMember
-          ? `بدأ إرسال رسالة الواتساب الخاصة إلى ${selectedTargetMember.fullName} بنجاح عبر خادم الواتساب المحلي.`
-          : `بدأ إرسال الرسائل عبر واتساب في الخلفية بأمان إلى ${targetWhatsAppUsers.length} شخص مع الفاصل الزمني.`;
+          ? `بدأ إرسال رسالة الواتساب الخاصة${withImgSuffix} إلى ${selectedTargetMember.fullName} بنجاح عبر خادم الواتساب المحلي.`
+          : `بدأ إرسال الرسائل عبر واتساب${withImgSuffix} في الخلفية بأمان إلى ${targetWhatsAppUsers.length} شخص مع الفاصل الزمني.`;
       setWaSendFeedback({ type: 'success', message: msg });
       setSuccessBanner(msg);
       setTimeout(() => setSuccessBanner(null), 8000);
@@ -756,6 +799,8 @@ export const AnnouncementsDashboard: React.FC<AnnouncementsDashboardProps> = ({
 
   const handleImageUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
+    // Reset input value so selecting the same file again triggers onChange
+    e.target.value = '';
     if (!file || !file.type.startsWith('image/')) return;
     setIsCompressingImage(true);
     const reader = new FileReader();
@@ -766,13 +811,20 @@ export const AnnouncementsDashboard: React.FC<AnnouncementsDashboardProps> = ({
         return;
       }
       try {
-        const compressed = await compressImageDataUrl(res, 900, 0.82);
+        const compressed = await compressImageDataUrl(res, 900, 0.82, 140_000);
         setImageUrl(compressed);
       } catch {
         setImageUrl(res);
       } finally {
         setIsCompressingImage(false);
       }
+    };
+    reader.onerror = () => {
+      setIsCompressingImage(false);
+      setWaSendFeedback({
+        type: 'error',
+        message: 'تعذر قراءة الصورة المختارة، يرجى اختيار صورة أخرى بصيغة JPG أو PNG.',
+      });
     };
     reader.readAsDataURL(file);
   };
@@ -1352,10 +1404,10 @@ export const AnnouncementsDashboard: React.FC<AnnouncementsDashboardProps> = ({
                     </div>
                     <div>
                       <span className="text-xs font-black text-slate-800 block">
-                        إرفاق صورة مع الإعلان (اختياري • بنظام الواتساب) 📷
+                        إرفاق صورة مع الإعلان (تُرسل مع النص كـ Media Caption في رسالة واحدة) 📷
                       </span>
                       <span className="text-[10px] text-slate-500 block">
-                        تظهر الصورة عند سحب سهم الإشعار للأسفل في ستارة الهاتف بدون فتحه، وتظهر داخل الإعلان عند فتحه
+                        تُرسل الصورة مع الكلام كوصف (Caption) داخل نفس الرسالة في الواتساب وفي لوحة إعلانات المخدومين بالموقع
                       </span>
                     </div>
                   </div>
@@ -1684,9 +1736,24 @@ export const AnnouncementsDashboard: React.FC<AnnouncementsDashboardProps> = ({
                       </span>
                     </div>
                   </div>
-                  <p className="text-xs sm:text-sm text-slate-800 font-semibold leading-relaxed whitespace-pre-wrap">
-                    {previewFormattedText}
-                  </p>
+                  {imageUrl ? (
+                    <div className="rounded-xl overflow-hidden border border-blue-200 bg-white">
+                      <div className="bg-slate-100/80 max-h-48 flex items-center justify-center border-b border-blue-100">
+                        <img
+                          src={imageUrl}
+                          alt="معاينة صورة الإعلان في الموقع"
+                          className="max-h-48 w-full object-contain"
+                        />
+                      </div>
+                      <p className="p-2.5 text-xs sm:text-sm text-slate-800 font-semibold leading-relaxed whitespace-pre-wrap">
+                        {previewFormattedText}
+                      </p>
+                    </div>
+                  ) : (
+                    <p className="text-xs sm:text-sm text-slate-800 font-semibold leading-relaxed whitespace-pre-wrap">
+                      {previewFormattedText}
+                    </p>
+                  )}
                   <div className="pt-2 border-t border-slate-100 flex items-center gap-1.5 flex-wrap">
                     <span className="text-[10px] text-slate-400 font-bold">
                       تفاعل المخدوم:
@@ -1782,9 +1849,23 @@ export const AnnouncementsDashboard: React.FC<AnnouncementsDashboardProps> = ({
                       <span className="text-rose-700 font-bold">خادم الواتساب غير متصل</span>
                     )}
                   </div>
-                  <p className="text-xs sm:text-sm text-emerald-950 font-semibold leading-relaxed whitespace-pre-wrap bg-white/80 rounded-xl p-2.5 border border-emerald-200/70">
-                    {previewWhatsAppText || '—'}
-                  </p>
+                  <div className="bg-white rounded-2xl overflow-hidden border border-emerald-300/90 shadow-2xs">
+                    {imageUrl && (
+                      <div className="relative bg-slate-100/80 max-h-48 flex items-center justify-center border-b border-emerald-100">
+                        <img
+                          src={imageUrl}
+                          alt="معاينة الصورة المرسلة للواتساب"
+                          className="max-h-48 w-full object-contain"
+                        />
+                        <span className="absolute top-2 right-2 px-2 py-0.5 rounded-lg bg-emerald-700/90 text-white text-[10px] font-bold shadow-xs">
+                          رسالة واحدة • صورة + تعليق (Media Caption)
+                        </span>
+                      </div>
+                    )}
+                    <p className="p-3 text-xs sm:text-sm text-emerald-950 font-semibold leading-relaxed whitespace-pre-wrap">
+                      {previewWhatsAppText || '—'}
+                    </p>
+                  </div>
 
                   <label className="flex items-center gap-2 pt-1 text-[11px] font-bold text-emerald-900 cursor-pointer select-none">
                     <input
@@ -1855,8 +1936,9 @@ export const AnnouncementsDashboard: React.FC<AnnouncementsDashboardProps> = ({
                     !waStatus?.connected ||
                     waStatus.isSending ||
                     isSendingWhatsApp ||
+                    isCompressingImage ||
                     targetWhatsAppUsers.length === 0 ||
-                    !content.trim()
+                    (!content.trim() && !imageUrl)
                   }
                   className="sm:flex-[1.6] py-3 px-4 rounded-2xl bg-emerald-600 hover:bg-emerald-700 disabled:bg-slate-300 disabled:text-slate-500 disabled:cursor-not-allowed text-white font-black text-xs shadow-md transition flex items-center justify-center gap-2 cursor-pointer"
                 >
@@ -1871,20 +1953,23 @@ export const AnnouncementsDashboard: React.FC<AnnouncementsDashboardProps> = ({
                       : waStatus?.isSending
                       ? 'جاري الإرسال عبر واتساب...'
                       : targetAudience === 'specific_person' && selectedTargetMember
-                      ? `إرسال واتساب لـ ${selectedTargetMember.fullName.split(/\s+/)[0]} فقط`
-                      : `إرسال إلى واتساب (${targetWhatsAppUsers.length} شخص)`}
+                      ? `إرسال واتساب${imageUrl ? ' (صورة + نص)' : ''} لـ ${selectedTargetMember.fullName.split(/\s+/)[0]} فقط`
+                      : `إرسال إلى واتساب${imageUrl ? ' (صورة + نص)' : ''} (${targetWhatsAppUsers.length} شخص)`}
                   </span>
                 </button>
                 <button
                   type="submit"
-                  disabled={targetAudience === 'specific_person' && !selectedTargetMember}
+                  disabled={
+                    isCompressingImage ||
+                    (targetAudience === 'specific_person' && !selectedTargetMember)
+                  }
                   className="sm:flex-[1.6] py-3 px-4 rounded-2xl bg-gradient-to-r from-blue-600 to-cyan-600 hover:from-blue-700 hover:to-cyan-700 disabled:from-slate-300 disabled:to-slate-300 disabled:text-slate-500 disabled:cursor-not-allowed text-white font-black text-xs shadow-md transition flex items-center justify-center gap-2 cursor-pointer"
                 >
                   <Send className="w-4 h-4 shrink-0" />
                   <span>
                     {targetAudience === 'specific_person' && selectedTargetMember
-                      ? `نشر الإعلان لـ ${selectedTargetMember.fullName.split(/\s+/)[0]} فقط 🚀`
-                      : `نشر الإعلان بالموقع (${targetCount} مخدوم) 🚀`}
+                      ? `نشر الإعلان${imageUrl ? ' بالصورة' : ''} لـ ${selectedTargetMember.fullName.split(/\s+/)[0]} فقط 🚀`
+                      : `نشر الإعلان بالموقع${imageUrl ? ' بالصورة' : ''} (${targetCount} مخدوم) 🚀`}
                   </span>
                 </button>
               </div>
@@ -2306,24 +2391,34 @@ export const AnnouncementsDashboard: React.FC<AnnouncementsDashboardProps> = ({
                           {ann.title}
                         </h4>
                       )}
-                    <p className="text-sm text-slate-700 leading-relaxed whitespace-pre-wrap font-medium bg-slate-50/70 p-3.5 rounded-2xl border border-slate-100">
-                      {ann.content}
-                    </p>
-                    {ann.imageUrl && ann.imageUrl.trim() !== '' && (
-                      <div
-                        onClick={() => setZoomedImage(ann.imageUrl || null)}
-                        className="relative group/img rounded-2xl overflow-hidden border border-slate-200 bg-slate-950/5 max-h-80 flex items-center justify-center cursor-pointer"
-                      >
-                        <img
-                          src={ann.imageUrl}
-                          alt={ann.title || 'صورة الإعلان'}
-                          className="max-h-80 w-full object-cover transition duration-300 group-hover/img:scale-[1.01]"
-                        />
-                        <div className="absolute bottom-2.5 left-2.5 px-2.5 py-1 rounded-xl bg-slate-900/75 backdrop-blur-xs text-white text-[11px] font-bold flex items-center gap-1.5 shadow-md">
-                          <ZoomIn className="w-3.5 h-3.5 text-cyan-300" />
-                          <span>تكبير الصورة</span>
+                    {ann.imageUrl &&
+                    ann.imageUrl.trim() !== '' &&
+                    !ann.imageUrl.startsWith('__D1_ANN_IMAGE_REF__:') ? (
+                      <div className="rounded-2xl overflow-hidden border border-slate-200 bg-slate-50/70 shadow-2xs">
+                        <div
+                          onClick={() => setZoomedImage(ann.imageUrl || null)}
+                          className="relative group/img bg-slate-100/80 max-h-96 flex items-center justify-center cursor-pointer border-b border-slate-200/80"
+                        >
+                          <img
+                            src={ann.imageUrl}
+                            alt={ann.title || 'صورة الإعلان'}
+                            className="max-h-96 w-full object-contain transition duration-300 group-hover/img:scale-[1.01]"
+                          />
+                          <div className="absolute bottom-2.5 left-2.5 px-2.5 py-1 rounded-xl bg-slate-900/75 backdrop-blur-xs text-white text-[11px] font-bold flex items-center gap-1.5 shadow-md">
+                            <ZoomIn className="w-3.5 h-3.5 text-cyan-300" />
+                            <span>تكبير الصورة</span>
+                          </div>
                         </div>
+                        {ann.content && ann.content.trim() !== '' && (
+                          <p className="p-3.5 text-sm text-slate-700 leading-relaxed whitespace-pre-wrap font-medium">
+                            {ann.content}
+                          </p>
+                        )}
                       </div>
+                    ) : (
+                      <p className="text-sm text-slate-700 leading-relaxed whitespace-pre-wrap font-medium bg-slate-50/70 p-3.5 rounded-2xl border border-slate-100">
+                        {ann.content}
+                      </p>
                     )}
                   </div>
 

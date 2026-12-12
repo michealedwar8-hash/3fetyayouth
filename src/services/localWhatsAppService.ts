@@ -26,6 +26,10 @@ export interface LocalWhatsAppBulkPayload {
   template: string;
   countryCode: string;
   sendContactCard?: boolean;
+  imageUrl?: string;
+  imageBase64?: string;
+  imageMimeType?: string;
+  imageFilename?: string;
 }
 
 export interface LocalWhatsAppChangeNumberPayload {
@@ -462,20 +466,87 @@ export const localWhatsAppService = {
       }))
       .filter((u) => u.name.length > 0 && u.phone.length > 0);
 
+    const rawImage = String(payload.imageUrl || '').trim();
+    let imageFields: Record<string, unknown> = {};
+    if (rawImage) {
+      const dataUrlMatch = /^data:([^;]+);base64,(.+)$/i.exec(rawImage);
+      if (dataUrlMatch) {
+        const mimeType = payload.imageMimeType || dataUrlMatch[1] || 'image/jpeg';
+        const base64Body = payload.imageBase64 || dataUrlMatch[2];
+        const ext = mimeType.includes('png')
+          ? 'png'
+          : mimeType.includes('webp')
+          ? 'webp'
+          : 'jpg';
+        const filename = payload.imageFilename || `announcement.${ext}`;
+        imageFields = {
+          sendMode: 'media_caption',
+          sendAsCaption: true,
+          singleMessage: true,
+          image: rawImage,
+          imageUrl: rawImage,
+          imageBase64: base64Body,
+          imageMimeType: mimeType,
+          imageFilename: filename,
+          caption: normalizedTemplate,
+          mediaCaption: normalizedTemplate,
+          media: {
+            type: 'image',
+            data: base64Body,
+            base64: base64Body,
+            dataUrl: rawImage,
+            mimetype: mimeType,
+            mimeType,
+            filename,
+            caption: normalizedTemplate,
+            mediaCaption: normalizedTemplate,
+            sendAsCaption: true,
+          },
+        };
+      } else if (/^https?:\/\//i.test(rawImage)) {
+        const mimeType = payload.imageMimeType || 'image/jpeg';
+        const filename = payload.imageFilename || 'announcement.jpg';
+        imageFields = {
+          sendMode: 'media_caption',
+          sendAsCaption: true,
+          singleMessage: true,
+          image: rawImage,
+          imageUrl: rawImage,
+          imageMimeType: mimeType,
+          imageFilename: filename,
+          caption: normalizedTemplate,
+          mediaCaption: normalizedTemplate,
+          media: {
+            type: 'image',
+            url: rawImage,
+            mimetype: mimeType,
+            mimeType,
+            filename,
+            caption: normalizedTemplate,
+            mediaCaption: normalizedTemplate,
+            sendAsCaption: true,
+          },
+        };
+      }
+    }
+
+    const requestBody: Record<string, unknown> = {
+      users: cleanUsers,
+      template: normalizedTemplate,
+      countryCode: String(payload.countryCode || '249').trim() || '249',
+      ...(typeof payload.sendContactCard === 'boolean'
+        ? { sendContactCard: payload.sendContactCard }
+        : {}),
+      ...imageFields,
+    };
+
     return requestLocalServer<Record<string, unknown>>(
       '/send-bulk',
       {
         method: 'POST',
-        body: JSON.stringify({
-          users: cleanUsers,
-          template: normalizedTemplate,
-          countryCode: String(payload.countryCode || '249').trim() || '249',
-          ...(typeof payload.sendContactCard === 'boolean'
-            ? { sendContactCard: payload.sendContactCard }
-            : {}),
-        }),
+        body: JSON.stringify(requestBody),
       },
-      15000
+      rawImage ? 30000 : 15000
     );
   },
 

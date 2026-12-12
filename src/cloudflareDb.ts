@@ -1952,6 +1952,8 @@ export function getCachedD1AnnouncementImage(announcementId: string): string | n
 
 const emptyAnnImageCooldown = new Map<string, number>();
 
+const ANN_IMAGE_EMPTY_COOLDOWN_MS = 15 * 1000;
+
 export function setCachedD1AnnouncementImage(announcementId: string, dataUrl: string): void {
   if (!announcementId || !dataUrl) return;
   emptyAnnImageCooldown.delete(announcementId);
@@ -1963,37 +1965,84 @@ export function setCachedD1AnnouncementImage(announcementId: string, dataUrl: st
   }
 }
 
-export function fetchD1AnnouncementImageLazy(announcementId: string): void {
+function notifyAnnouncementImageReady(): void {
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent('three_youths_announcements_updated'));
+    window.dispatchEvent(new CustomEvent('three_youths_session_updated'));
+  }
+}
+
+async function fetchAnnouncementImageFromLocalExpress(announcementId: string): Promise<string | null> {
+  try {
+    const localRes = await fetch(`/api/images/announcement/${encodeURIComponent(announcementId)}.png`, {
+      cache: 'no-store'
+    });
+    if (!localRes.ok) return null;
+    const blob = await localRes.blob();
+    if (!blob || blob.size === 0 || !blob.type.startsWith('image/')) return null;
+    return await new Promise<string | null>((resolve) => {
+      const reader = new FileReader();
+      reader.onloadend = () => {
+        resolve(typeof reader.result === 'string' && reader.result.startsWith('data:') ? reader.result : null);
+      };
+      reader.onerror = () => resolve(null);
+      reader.readAsDataURL(blob);
+    });
+  } catch {
+    return null;
+  }
+}
+
+export function fetchD1AnnouncementImageLazy(announcementId: string, retryAttempt = 0): void {
   if (!announcementId) return;
-  const emptyTs = emptyAnnImageCooldown.get(announcementId);
-  if (emptyTs && Date.now() - emptyTs < EMPTY_MEDIA_COOLDOWN_MS) return;
+  if (retryAttempt === 0) {
+    const emptyTs = emptyAnnImageCooldown.get(announcementId);
+    if (emptyTs && Date.now() - emptyTs < ANN_IMAGE_EMPTY_COOLDOWN_MS) return;
+  }
   if (getCachedD1AnnouncementImage(announcementId) || inFlightAnnImageFetches.has(announcementId)) return;
   inFlightAnnImageFetches.add(announcementId);
-  fetch(getCloudflareApiUrl(`/api/media/ann/${encodeURIComponent(announcementId)}`, false), {
-    mode: 'cors',
-    cache: 'default'
-  })
-    .then(async (res) => {
-      if (!res.ok) {
-        emptyAnnImageCooldown.set(announcementId, Date.now());
+
+  (async () => {
+    try {
+      const cfRes = await fetch(
+        getCloudflareApiUrl(`/api/media/ann/${encodeURIComponent(announcementId)}`, retryAttempt > 0),
+        {
+          mode: 'cors',
+          cache: retryAttempt > 0 ? 'no-store' : 'default'
+        }
+      ).catch(() => null);
+
+      if (cfRes && cfRes.ok) {
+        const text = await cfRes.text();
+        if (text && (text.startsWith('data:') || text.startsWith('http://') || text.startsWith('https://'))) {
+          setCachedD1AnnouncementImage(announcementId, text);
+          notifyAnnouncementImageReady();
+          return;
+        }
+      }
+
+      // Fallback to Express backend /api/images/announcement/:id.png
+      const localDataUrl = await fetchAnnouncementImageFromLocalExpress(announcementId);
+      if (localDataUrl) {
+        setCachedD1AnnouncementImage(announcementId, localDataUrl);
+        notifyAnnouncementImageReady();
         return;
       }
-      const text = await res.text();
-      if (text && text.startsWith('data:')) {
-        setCachedD1AnnouncementImage(announcementId, text);
-        if (typeof window !== 'undefined') {
-          window.dispatchEvent(new CustomEvent('three_youths_session_updated'));
-        }
+
+      // Brief retry for newly uploaded announcement images propagating across edge nodes
+      if (retryAttempt < 2) {
+        setTimeout(() => {
+          fetchD1AnnouncementImageLazy(announcementId, retryAttempt + 1);
+        }, retryAttempt === 0 ? 1500 : 3500);
       } else {
         emptyAnnImageCooldown.set(announcementId, Date.now());
       }
-    })
-    .catch(() => {
+    } catch {
       emptyAnnImageCooldown.set(announcementId, Date.now());
-    })
-    .finally(() => {
+    } finally {
       inFlightAnnImageFetches.delete(announcementId);
-    });
+    }
+  })();
 }
 
 export function removeCachedD1AnnouncementImage(announcementId: string): void {
@@ -4992,7 +5041,8 @@ export async function fetchFullStateFromCloudflareD1(force = false): Promise<Rec
                   a.imageUrl = cachedImg;
                 } else {
                   fetchD1AnnouncementImageLazy(refId);
-                  a.imageUrl = undefined;
+                  // Keep the ref token intact so storageService can resolve it once the lazy fetch finishes
+                  a.imageUrl = `__D1_ANN_IMAGE_REF__:${refId}`;
                 }
               } else if (!a.imageUrl && a.id) {
                 const cachedImg = getCachedD1AnnouncementImage(a.id);
