@@ -41,6 +41,10 @@ import {
   LocalWhatsAppBulkUser,
   normalizeTemplateForWhatsAppServer,
 } from '../../services/localWhatsAppService';
+import {
+  formatRecipientNameWithTitle,
+  RecipientNameFormatMode,
+} from '../../utils/recipientNameFormatter';
 
 export type AnnouncementTemplateType =
   | 'meeting_reminder_7pm'
@@ -50,20 +54,14 @@ export type AnnouncementTemplateType =
   | 'specific_person'
   | 'custom';
 
-type WhatsAppNameFormat = 'first' | 'first_second' | 'full';
+type WhatsAppNameFormat = RecipientNameFormatMode;
 
 function formatMemberNameForWhatsApp(
   fullName: string,
-  mode: WhatsAppNameFormat
+  mode: WhatsAppNameFormat,
+  role?: UserRole
 ): string {
-  const parts = String(fullName || '')
-    .trim()
-    .split(/\s+/)
-    .filter(Boolean);
-  if (parts.length === 0) return '';
-  if (mode === 'first') return parts[0];
-  if (mode === 'first_second') return parts.slice(0, 2).join(' ');
-  return parts.join(' ');
+  return formatRecipientNameWithTitle(fullName, role, mode);
 }
 
 const WA_COUNTRY_OPTIONS = [
@@ -473,7 +471,7 @@ export const AnnouncementsDashboard: React.FC<AnnouncementsDashboardProps> = ({
     for (let i = 0; i < targetMembersList.length; i++) {
       const m = targetMembersList[i];
       if (!m) continue;
-      const name = formatMemberNameForWhatsApp(m.fullName || '', waNameFormat);
+      const name = formatMemberNameForWhatsApp(m.fullName || '', waNameFormat, m.role);
       const rawPhone = String(m.whatsapp || m.phone || '').trim();
       const digitsOnly = rawPhone.replace(/\D/g, '');
       if (!name || digitsOnly.length < 7) continue;
@@ -545,8 +543,13 @@ export const AnnouncementsDashboard: React.FC<AnnouncementsDashboardProps> = ({
   );
 
   const previewWhatsAppName = useMemo(
-    () => formatMemberNameForWhatsApp(previewSampleMember.fullName, waNameFormat),
-    [previewSampleMember.fullName, waNameFormat]
+    () =>
+      formatMemberNameForWhatsApp(
+        previewSampleMember.fullName,
+        waNameFormat,
+        previewSampleMember.role
+      ),
+    [previewSampleMember.fullName, previewSampleMember.role, waNameFormat]
   );
 
   const previewWhatsAppText = useMemo(() => {
@@ -1711,17 +1714,29 @@ export const AnnouncementsDashboard: React.FC<AnnouncementsDashboardProps> = ({
                           {
                             id: 'first',
                             label: 'الاسم الأول فقط',
-                            sample: formatMemberNameForWhatsApp(previewSampleMember.fullName, 'first'),
+                            sample: formatMemberNameForWhatsApp(
+                              previewSampleMember.fullName,
+                              'first',
+                              previewSampleMember.role
+                            ),
                           },
                           {
                             id: 'first_second',
                             label: 'الاسم الأول والثاني',
-                            sample: formatMemberNameForWhatsApp(previewSampleMember.fullName, 'first_second'),
+                            sample: formatMemberNameForWhatsApp(
+                              previewSampleMember.fullName,
+                              'first_second',
+                              previewSampleMember.role
+                            ),
                           },
                           {
                             id: 'full',
                             label: 'الاسم كامل (ثلاثي)',
-                            sample: formatMemberNameForWhatsApp(previewSampleMember.fullName, 'full'),
+                            sample: formatMemberNameForWhatsApp(
+                              previewSampleMember.fullName,
+                              'full',
+                              previewSampleMember.role
+                            ),
                           },
                         ] as const
                       ).map((opt) => {
@@ -1749,6 +1764,9 @@ export const AnnouncementsDashboard: React.FC<AnnouncementsDashboardProps> = ({
                         );
                       })}
                     </div>
+                    <p className="text-[10px] font-bold text-emerald-800/90">
+                      يُضاف لقب «أ.» تلقائياً قبل أسماء جميع الخدام بمختلف رتبهم (خادم، أمين خدمة، أمين اجتماع، مدير/مسؤول مجتمع) و«أبونا» للآباء الكهنة.
+                    </p>
                   </div>
 
                   <div className="flex items-center justify-between gap-2 text-[11px] font-bold text-emerald-900 pt-1">

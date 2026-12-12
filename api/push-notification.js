@@ -742,14 +742,40 @@ export async function recordAnnouncementInteraction({ announcementId, memberId, 
 
 function personalizeTextForSubscriber(rawText, sub) {
   if (!rawText) return '';
-  const firstName =
+  const rawName =
     (sub?.name && String(sub.name).trim()) ||
-    (sub?.fullName && String(sub.fullName).trim().split(/\s+/)[0]) ||
+    (sub?.fullName && String(sub.fullName).trim()) ||
     'أخي الحبيب';
+  const role = String(sub?.role || 'member').trim().toLowerCase();
+  const isPriest = role === 'priest';
+  const isServantRank =
+    role === 's' ||
+    role === 'servant' ||
+    role === 'service_secretary' ||
+    role === 'meeting_secretary' ||
+    role === 'community_manager' ||
+    role === 'community_owner';
+
+  let core = rawName;
+  if (isPriest || isServantRank) {
+    core = core
+      .replace(/^(?:أ\.|ا\.|أ\/|ا\/|أستاذة|استاذة|أستاذ|استاذ|أبونا|ابونا|القمص|القس)\s+/u, '')
+      .replace(/^(?:أ\.|ا\.)\s*/u, '')
+      .trim() || rawName;
+  }
+  const baseFirst = core.split(/\s+/)[0] || core;
+  const firstName = isPriest
+    ? `أبونا ${baseFirst}`
+    : isServantRank
+    ? `أ. ${baseFirst}`
+    : baseFirst;
+
   return String(rawText)
     .replace(/\[الاسم الأول\]/g, firstName)
     .replace(/\[الاسم الاول\]/g, firstName)
     .replace(/\[الاسم\]/g, firstName)
+    .replace(/\{name\}/gi, firstName)
+    .replace(/\{first_name\}/gi, firstName)
     .replace(/\bفلان\b/g, firstName);
 }
 

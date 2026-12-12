@@ -2,6 +2,7 @@ import React, { useState, useEffect } from 'react';
 import { storageService, notificationService } from '../services/storageService';
 import { oneSignalService } from '../services/oneSignalService';
 import { Announcement, Registrant, UserRole } from '../types';
+import { formatRecipientNameWithTitle } from '../utils/recipientNameFormatter';
 import {
   Bell,
   X,
@@ -430,15 +431,21 @@ export const NotificationShade: React.FC<NotificationShadeProps> = ({
                         </div>
 
                         <p className="text-xs text-slate-300 line-clamp-2 leading-relaxed">
-                          {ann.content
-                            .replace(
-                              /\[الاسم الأول\]/g,
-                              (currentUser?.fullName || 'أخي الحبيب').split(' ')[0]
-                            )
-                            .replace(
-                              /\[الاسم الاول\]/g,
-                              (currentUser?.fullName || 'أخي الحبيب').split(' ')[0]
-                            )}
+                          {(() => {
+                            const formattedName = currentUser?.fullName
+                              ? formatRecipientNameWithTitle(
+                                  currentUser.fullName,
+                                  currentUser.role || currentUserRole,
+                                  'first'
+                                )
+                              : 'أخي الحبيب';
+                            return ann.content
+                              .replace(/\[الاسم الأول\]/g, formattedName)
+                              .replace(/\[الاسم الاول\]/g, formattedName)
+                              .replace(/\[الاسم\]/g, formattedName)
+                              .replace(/\{name\}/gi, formattedName)
+                              .replace(/\{first_name\}/gi, formattedName);
+                          })()}
                         </p>
 
                         {/* Pull-down Expandable Image Preview inside Notification Shade */}

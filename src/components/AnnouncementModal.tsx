@@ -1,6 +1,7 @@
 import React from 'react';
-import { Announcement } from '../types';
+import { Announcement, UserRole } from '../types';
 import { storageService } from '../services/storageService';
+import { formatRecipientNameWithTitle } from '../utils/recipientNameFormatter';
 import { 
   X, 
   Share2,
@@ -12,6 +13,7 @@ interface AnnouncementModalProps {
   onClose: () => void;
   currentUserId?: string;
   memberFirstName?: string;
+  memberRole?: UserRole;
   onOpenWhatsApp?: (phone: string, text: string) => void;
 }
 
@@ -19,7 +21,8 @@ export const AnnouncementModal: React.FC<AnnouncementModalProps> = ({
   announcement,
   onClose,
   currentUserId,
-  memberFirstName
+  memberFirstName,
+  memberRole
 }) => {
   const [reaction, setReaction] = React.useState<string | null>(null);
   const [isImageZoomed, setIsImageZoomed] = React.useState(false);
@@ -33,19 +36,35 @@ export const AnnouncementModal: React.FC<AnnouncementModalProps> = ({
     }
   }, [currentUserId, announcement.id]);
 
-  // Format message text
+  // Format message text with automatic servant/priest honorifics (أ. / أبونا)
+  const resolvedMember = currentUserId
+    ? storageService.getRegistrants().find(r => r.id === currentUserId)
+    : undefined;
+  const resolvedRole = memberRole || resolvedMember?.role;
+  const resolvedDisplayName = memberFirstName
+    ? (resolvedRole
+        ? formatRecipientNameWithTitle(memberFirstName, resolvedRole, 'first')
+        : memberFirstName)
+    : (resolvedMember
+        ? formatRecipientNameWithTitle(resolvedMember.fullName, resolvedMember.role, 'first')
+        : '');
+
   let content = announcement.content;
-  if (memberFirstName) {
+  if (resolvedDisplayName) {
     content = content
-      .replace(/\[الاسم الأول\]/g, memberFirstName)
-      .replace(/\[الاسم الاول\]/g, memberFirstName)
-      .replace(/\[الاسم\]/g, memberFirstName)
-      .replace(/\bفلان\b/g, memberFirstName);
+      .replace(/\[الاسم الأول\]/g, resolvedDisplayName)
+      .replace(/\[الاسم الاول\]/g, resolvedDisplayName)
+      .replace(/\[الاسم\]/g, resolvedDisplayName)
+      .replace(/\{name\}/gi, resolvedDisplayName)
+      .replace(/\{first_name\}/gi, resolvedDisplayName)
+      .replace(/\bفلان\b/g, resolvedDisplayName);
   } else {
     content = content
       .replace(/\[الاسم الأول\]/g, 'أخي الحبيب')
       .replace(/\[الاسم الاول\]/g, 'أخي الحبيب')
       .replace(/\[الاسم\]/g, 'أخي الحبيب')
+      .replace(/\{name\}/gi, 'أخي الحبيب')
+      .replace(/\{first_name\}/gi, 'أخي الحبيب')
       .replace(/\bفلان\b/g, 'أخي الحبيب');
   }
 

@@ -1,7 +1,8 @@
 import React, { useEffect, useState, useRef } from 'react';
-import { Announcement } from '../types';
+import { Announcement, UserRole } from '../types';
 import { storageService } from '../services/storageService';
 import { oneSignalService } from '../services/oneSignalService';
+import { formatRecipientNameWithTitle } from '../utils/recipientNameFormatter';
 import { MessageCircle, X, ChevronLeft, ChevronDown } from 'lucide-react';
 
 interface WhatsAppPushToastProps {
@@ -9,13 +10,15 @@ interface WhatsAppPushToastProps {
   onOpenAnnouncement: (ann: Announcement) => void;
   onDismiss: () => void;
   memberFirstName?: string;
+  memberRole?: UserRole;
 }
 
 export const WhatsAppPushToast: React.FC<WhatsAppPushToastProps> = ({
   announcement,
   onOpenAnnouncement,
   onDismiss,
-  memberFirstName
+  memberFirstName,
+  memberRole
 }) => {
   const [isVisible, setIsVisible] = useState(false);
   const [isExpanded, setIsExpanded] = useState(false);
@@ -45,19 +48,26 @@ export const WhatsAppPushToast: React.FC<WhatsAppPushToastProps> = ({
 
   if (!announcement || !isVisible) return null;
 
-  // Format content with member name if available
+  // Format content with member name and automatic servant/priest honorific (أ. / أبونا)
+  const displayName = memberFirstName
+    ? (memberRole ? formatRecipientNameWithTitle(memberFirstName, memberRole, 'first') : memberFirstName)
+    : '';
   let previewText = announcement.content;
-  if (memberFirstName) {
+  if (displayName) {
     previewText = previewText
-      .replace(/\[الاسم الأول\]/g, memberFirstName)
-      .replace(/\[الاسم الاول\]/g, memberFirstName)
-      .replace(/\[الاسم\]/g, memberFirstName)
-      .replace(/\bفلان\b/g, memberFirstName);
+      .replace(/\[الاسم الأول\]/g, displayName)
+      .replace(/\[الاسم الاول\]/g, displayName)
+      .replace(/\[الاسم\]/g, displayName)
+      .replace(/\{name\}/gi, displayName)
+      .replace(/\{first_name\}/gi, displayName)
+      .replace(/\bفلان\b/g, displayName);
   } else {
     previewText = previewText
       .replace(/\[الاسم الأول\]/g, 'أخي الحبيب')
       .replace(/\[الاسم الاول\]/g, 'أخي الحبيب')
       .replace(/\[الاسم\]/g, 'أخي الحبيب')
+      .replace(/\{name\}/gi, 'أخي الحبيب')
+      .replace(/\{first_name\}/gi, 'أخي الحبيب')
       .replace(/\bفلان\b/g, 'أخي الحبيب');
   }
 

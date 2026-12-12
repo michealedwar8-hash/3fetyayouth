@@ -1,3 +1,4 @@
+import { formatRecipientNameWithTitle } from '../utils/recipientNameFormatter';
 import {
   cloudflareDb,
   CLOUDFLARE_WORKER_URL,
@@ -13485,7 +13486,9 @@ export const storageService = {
 
 
   formatAnnouncementTextForMember(templateText: string, member: Registrant): string {
-    const firstName = member.fullName.trim().split(/\s+/)[0] || member.fullName;
+    const firstName =
+      formatRecipientNameWithTitle(member.fullName, member.role, 'first') ||
+      member.fullName;
     return templateText
       .replace(/\[الاسم الأول\]/g, firstName)
       .replace(/\[الاسم الاول\]/g, firstName)

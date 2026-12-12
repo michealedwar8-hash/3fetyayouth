@@ -8,6 +8,7 @@ import { MemberLogin } from './components/MemberLogin';
 import { Registrant, AdminSession, Announcement, UserRole, getMemberGender } from './types';
 import { ROLE_PERMISSIONS, storageService, notificationService, isPermanentCommunityOwner } from './services/storageService';
 import { oneSignalService } from './services/oneSignalService';
+import { formatRecipientNameWithTitle } from './utils/recipientNameFormatter';
 import {
   clientToMasterPhotoAndDataShield,
   enforceNuclearStaleCacheReset,
@@ -617,7 +618,12 @@ export default function App() {
       if (announcements.length === 0) return;
 
       const nowMs = Date.now();
-      const firstName = (resolvedMember?.fullName || adminSession?.name || 'أخي الحبيب').trim().split(/\s+/)[0];
+      const firstName =
+        formatRecipientNameWithTitle(
+          resolvedMember?.fullName || adminSession?.name || 'أخي الحبيب',
+          resolvedMember?.role || adminSession?.role || 'member',
+          'first'
+        ) || 'أخي الحبيب';
       const currentActorName = (resolvedMember?.fullName || adminSession?.name || '').trim();
 
       for (const ann of announcements) {
@@ -1377,7 +1383,14 @@ export default function App() {
               }
               setActivePushAnnouncement(null);
             }}
-            memberFirstName={loggedInMember?.fullName?.split(' ')[0]}
+            memberFirstName={
+              loggedInMember?.fullName
+                ? formatRecipientNameWithTitle(loggedInMember.fullName, loggedInMember.role, 'first')
+                : adminSession?.name
+                  ? formatRecipientNameWithTitle(adminSession.name, adminSession.role, 'first')
+                  : undefined
+            }
+            memberRole={loggedInMember?.role || adminSession?.role}
           />
         </Suspense>
       )}
@@ -1391,6 +1404,8 @@ export default function App() {
           (adminSession.email && (r.phone === adminSession.email || r.email === adminSession.email)) ||
           (adminSession.role === 'community_owner' && r.role === 'community_owner')
         ) : undefined);
+        const resolvedViewerRole = resolvedViewer?.role || loggedInMember?.role || adminSession?.role;
+        const resolvedViewerRawName = resolvedViewer?.fullName || loggedInMember?.fullName || adminSession?.name || '';
 
         return (
           <Suspense fallback={null}>
@@ -1407,7 +1422,12 @@ export default function App() {
                 setSelectedModalAnnouncement(null);
               }}
               currentUserId={resolvedViewer?.id || loggedInMember?.id || adminSession?.id}
-              memberFirstName={resolvedViewer?.fullName?.split(' ')[0] || loggedInMember?.fullName?.split(' ')[0] || adminSession?.name?.split(' ')[0]}
+              memberFirstName={
+                resolvedViewerRawName
+                  ? formatRecipientNameWithTitle(resolvedViewerRawName, resolvedViewerRole, 'first')
+                  : undefined
+              }
+              memberRole={resolvedViewerRole}
             />
           </Suspense>
         );

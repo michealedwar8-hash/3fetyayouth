@@ -3124,7 +3124,9 @@ app.post('/api/push-notification', async (req, res) => {
         const cleanMessage = (message || '')
           .replace(/\[الاسم الأول\]/g, 'أخي الحبيب')
           .replace(/\[الاسم الاول\]/g, 'أخي الحبيب')
-          .replace(/\[الاسم\]/g, 'أخي الحبيب');
+          .replace(/\[الاسم\]/g, 'أخي الحبيب')
+          .replace(/\{name\}/gi, 'أخي الحبيب')
+          .replace(/\{first_name\}/gi, 'أخي الحبيب');
 
         const payload: Record<string, any> = {
           app_id: ONESIGNAL_APP_ID,

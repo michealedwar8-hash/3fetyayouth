@@ -3,6 +3,7 @@ import { AdminSession, Registrant, AttendanceRecord, UserRole, getMemberGender, 
 import { storageService, ROLE_PERMISSIONS, hasAccess, normalizeArabicNameForComparison, isThreePartNameMatch, isPermanentCommunityOwner, normalizeMember } from '../services/storageService';
 import { applySmartNeverShrinkState, filterOutDeletedAndGhosts, isPollingFrozen, deduplicateAndMergeMembers, ensureUniqueSingleCardPerMember, getFastStateSignature, mergeNewMembersAdditive, forceFetchAndSyncAllMembers, getPermanentDeletedIdsSet, getPermanentDeletedNamesSet, getBaseMemberId } from '../cloudflareDb';
 import { oneSignalService } from '../services/oneSignalService';
+import { formatRecipientNameWithTitle } from '../utils/recipientNameFormatter';
 
 const MakhdomeenView = lazy(() => import('./views/MakhdomeenView').then(m => ({ default: m.MakhdomeenView })));
 const NotificationShade = lazy(() => import('./NotificationShade').then(m => ({ default: m.NotificationShade })));
@@ -1581,7 +1582,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             announcement={selectedShadeAnnouncement}
             onClose={() => setSelectedShadeAnnouncement(null)}
             currentUserId={session.name}
-            memberFirstName={session.name?.split(' ')[0]}
+            memberFirstName={formatRecipientNameWithTitle(session.name || '', currentRole, 'first')}
+            memberRole={currentRole}
           />
         </Suspense>
       )}

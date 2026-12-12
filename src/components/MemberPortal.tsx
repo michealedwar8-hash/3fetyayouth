@@ -25,6 +25,7 @@ import { IdCardItem } from './IdCardItem';
 import { MemberAnnouncements } from './MemberAnnouncements';
 import { NotificationShade } from './NotificationShade';
 import { AnnouncementModal } from './AnnouncementModal';
+import { formatRecipientNameWithTitle } from '../utils/recipientNameFormatter';
 
 const EditMemberModal = lazy(() =>
   import('./EditMemberModal').then(m => ({ default: m.EditMemberModal }))
@@ -1675,7 +1676,8 @@ export const MemberPortal: React.FC<MemberPortalProps> = ({
           announcement={selectedShadeAnnouncement}
           onClose={() => setSelectedShadeAnnouncement(null)}
           currentUserId={currentMember.id}
-          memberFirstName={currentMember.fullName.split(' ')[0]}
+          memberFirstName={formatRecipientNameWithTitle(currentMember.fullName, currentMember.role, 'first')}
+          memberRole={currentMember.role}
         />
       )}
 
