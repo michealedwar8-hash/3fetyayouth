@@ -31,6 +31,9 @@ export interface LocalWhatsAppBulkPayload {
   imageBase64?: string;
   imageMimeType?: string;
   imageFilename?: string;
+  jpegThumbnail?: string;
+  imageWidth?: number;
+  imageHeight?: number;
   compressImageForBudget?: (maxDataUrlChars: number) => Promise<string>;
 }
 
@@ -509,6 +512,21 @@ export const localWhatsAppService = {
     ): Record<string, unknown> => {
       if (!imgStr) return basePayload;
 
+      const cleanThumb = payload.jpegThumbnail
+        ? String(payload.jpegThumbnail)
+            .trim()
+            .replace(/^data:[^;]+;base64,/i, '')
+            .replace(/\s+/g, '')
+        : '';
+      const validWidth =
+        typeof payload.imageWidth === 'number' && payload.imageWidth > 0
+          ? Math.round(payload.imageWidth)
+          : undefined;
+      const validHeight =
+        typeof payload.imageHeight === 'number' && payload.imageHeight > 0
+          ? Math.round(payload.imageHeight)
+          : undefined;
+
       const dataUrlMatch = /^data:([^;]+);base64,(.+)$/i.exec(imgStr);
       if (dataUrlMatch) {
         const mimeType = payload.imageMimeType || dataUrlMatch[1] || 'image/jpeg';
@@ -528,6 +546,9 @@ export const localWhatsAppService = {
           image: imgStr,
           imageMimeType: mimeType,
           imageFilename: filename,
+          ...(cleanThumb ? { jpegThumbnail: cleanThumb } : {}),
+          ...(validWidth ? { width: validWidth } : {}),
+          ...(validHeight ? { height: validHeight } : {}),
           caption: normalizedTemplate,
           mediaCaption: normalizedTemplate,
           media: {
@@ -535,6 +556,9 @@ export const localWhatsAppService = {
             ...(includeMediaMirror ? { data: base64Body } : {}),
             mimetype: mimeType,
             filename,
+            ...(cleanThumb ? { jpegThumbnail: cleanThumb } : {}),
+            ...(validWidth ? { width: validWidth } : {}),
+            ...(validHeight ? { height: validHeight } : {}),
             caption: normalizedTemplate,
             mediaCaption: normalizedTemplate,
             sendAsCaption: true,
@@ -554,6 +578,9 @@ export const localWhatsAppService = {
           imageUrl: imgStr,
           imageMimeType: mimeType,
           imageFilename: filename,
+          ...(cleanThumb ? { jpegThumbnail: cleanThumb } : {}),
+          ...(validWidth ? { width: validWidth } : {}),
+          ...(validHeight ? { height: validHeight } : {}),
           caption: normalizedTemplate,
           mediaCaption: normalizedTemplate,
           media: {
@@ -561,6 +588,9 @@ export const localWhatsAppService = {
             url: imgStr,
             mimetype: mimeType,
             filename,
+            ...(cleanThumb ? { jpegThumbnail: cleanThumb } : {}),
+            ...(validWidth ? { width: validWidth } : {}),
+            ...(validHeight ? { height: validHeight } : {}),
             caption: normalizedTemplate,
             mediaCaption: normalizedTemplate,
             sendAsCaption: true,

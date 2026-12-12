@@ -250,34 +250,72 @@ function compressImageDataUrl(
 }
 
 /**
- * Prepares the image for WhatsApp Media Caption at 100% ORIGINAL FULL QUALITY:
- * - JPEGs up to ~15MB raw (20M base64 chars) are passed BIT-FOR-BIT UNTOUCHED (zero re-encoding, zero lag).
- * - PNG/WebP images are rendered at 100% exact native width x height (NO downscaling) at 0.97 JPEG quality
- *   so every iOS/Android WhatsApp client displays razor-sharp text & graphics without PNG thumbnail glitches.
+ * Prepares the image for WhatsApp Media Caption at 100% ORIGINAL FULL QUALITY
+ * AND generates the tiny WhatsApp-native blurred preview thumbnail (`jpegThumbnail`, 48px JPEG)
+ * plus exact original `width` & `height` right in the browser (0ms server work, no sharp/jimp needed):
+ * - JPEGs up to ~15MB raw (20M base64 chars) keep their BIT-FOR-BIT UNTOUCHED ORIGINAL bytes.
+ * - PNG/WebP images are rendered at 100% exact native width x height (NO downscaling) at 0.97 JPEG quality.
  * - Only gigantic (>15MB) raw camera files exceeding WhatsApp's 16MB photo limit are gently capped to 2560px.
  */
 function prepareOriginalQualityWhatsAppImage(
   dataUrl: string,
   fileMimeType?: string
-): Promise<{ dataUrl: string; mimeType: string }> {
+): Promise<{
+  dataUrl: string;
+  mimeType: string;
+  jpegThumbnail?: string;
+  width?: number;
+  height?: number;
+}> {
   const MAX_ORIGINAL_DATAURL_CHARS = 20_000_000; // ~15MB raw image (fits WhatsApp's 16MB limit & 25MB local server)
   const isJpeg =
     /^image\/jpe?g$/i.test(fileMimeType || '') ||
     /^data:image\/jpe?g;base64,/i.test(dataUrl);
 
-  // Exact bit-for-bit original JPEG (zero canvas work, zero quality loss)
-  if (isJpeg && dataUrl.length <= MAX_ORIGINAL_DATAURL_CHARS) {
-    return Promise.resolve({ dataUrl, mimeType: 'image/jpeg' });
-  }
-
   return new Promise((resolve) => {
     const img = new Image();
     img.onload = () => {
       try {
+        const naturalW = img.naturalWidth || img.width;
+        const naturalH = img.naturalHeight || img.height;
+
+        // 1) Generate WhatsApp-standard tiny blurred preview thumbnail (48px wide JPEG, ~1-2KB pure base64)
+        let jpegThumbnail: string | undefined;
+        try {
+          const thumbW = Math.min(48, Math.max(16, naturalW));
+          const thumbH = Math.max(16, Math.round((naturalH * thumbW) / Math.max(1, naturalW)));
+          const thumbCanvas = document.createElement('canvas');
+          thumbCanvas.width = thumbW;
+          thumbCanvas.height = thumbH;
+          const tCtx = thumbCanvas.getContext('2d');
+          if (tCtx) {
+            tCtx.fillStyle = '#ffffff';
+            tCtx.fillRect(0, 0, thumbW, thumbH);
+            tCtx.drawImage(img, 0, 0, thumbW, thumbH);
+            const thumbDataUrl = thumbCanvas.toDataURL('image/jpeg', 0.55);
+            const rawB64 = thumbDataUrl.replace(/^data:[^;]+;base64,/i, '').trim();
+            if (rawB64.length > 32) {
+              jpegThumbnail = rawB64;
+            }
+          }
+        } catch {}
+
+        // 2) Exact bit-for-bit original JPEG (zero re-encoding, 100% original bytes + blurred thumbnail!)
+        if (isJpeg && dataUrl.length <= MAX_ORIGINAL_DATAURL_CHARS) {
+          resolve({
+            dataUrl,
+            mimeType: 'image/jpeg',
+            jpegThumbnail,
+            width: naturalW,
+            height: naturalH,
+          });
+          return;
+        }
+
+        // 3) PNG/WebP or >15MB raw file -> render at full native dimensions (or 2560px if >15MB)
         const canvas = document.createElement('canvas');
-        let w = img.naturalWidth || img.width;
-        let h = img.naturalHeight || img.height;
-        // Keep 100% exact native dimensions unless the raw file exceeded WhatsApp's 16MB limit
+        let w = naturalW;
+        let h = naturalH;
         if (dataUrl.length > MAX_ORIGINAL_DATAURL_CHARS) {
           const maxEdge = 2560;
           if (w > maxEdge || h > maxEdge) {
@@ -290,7 +328,13 @@ function prepareOriginalQualityWhatsAppImage(
         canvas.height = h;
         const ctx = canvas.getContext('2d');
         if (!ctx) {
-          resolve({ dataUrl, mimeType: fileMimeType || 'image/jpeg' });
+          resolve({
+            dataUrl,
+            mimeType: fileMimeType || 'image/jpeg',
+            jpegThumbnail,
+            width: naturalW,
+            height: naturalH,
+          });
           return;
         }
         ctx.imageSmoothingEnabled = true;
@@ -300,7 +344,13 @@ function prepareOriginalQualityWhatsAppImage(
         ctx.drawImage(img, 0, 0, w, h);
         const quality = dataUrl.length > MAX_ORIGINAL_DATAURL_CHARS ? 0.94 : 0.97;
         const hdJpeg = canvas.toDataURL('image/jpeg', quality);
-        resolve({ dataUrl: hdJpeg, mimeType: 'image/jpeg' });
+        resolve({
+          dataUrl: hdJpeg,
+          mimeType: 'image/jpeg',
+          jpegThumbnail,
+          width: w,
+          height: h,
+        });
       } catch {
         resolve({ dataUrl, mimeType: fileMimeType || 'image/jpeg' });
       }
@@ -361,7 +411,13 @@ export const AnnouncementsDashboard: React.FC<AnnouncementsDashboardProps> = ({
   const [content, setContent] = useState(ANNOUNCEMENT_TEMPLATES[0].content);
   const [imageUrl, setImageUrl] = useState('');
   const [waHdImageUrl, setWaHdImageUrl] = useState('');
-  const [waImageMeta, setWaImageMeta] = useState<{ filename: string; mimeType: string } | null>(null);
+  const [waImageMeta, setWaImageMeta] = useState<{
+    filename: string;
+    mimeType: string;
+    jpegThumbnail?: string;
+    width?: number;
+    height?: number;
+  } | null>(null);
   const [isCompressingImage, setIsCompressingImage] = useState(false);
   const [targetAudience, setTargetAudience] =
     useState<AnnouncementTargetAudience>('all');
@@ -376,7 +432,6 @@ export const AnnouncementsDashboard: React.FC<AnnouncementsDashboardProps> = ({
   // Local WhatsApp Server Integration State (http://localhost:3001)
   const [waStatus, setWaStatus] = useState<LocalWhatsAppStatus | null>(null);
   const [isCheckingWaStatus, setIsCheckingWaStatus] = useState(false);
-  const [waServerError, setWaServerError] = useState<string | null>(null);
   const [isSendingWhatsApp, setIsSendingWhatsApp] = useState(false);
   const [waNameFormat, setWaNameFormat] = useState<WhatsAppNameFormat>('first');
   const [waSendContactCard, setWaSendContactCard] = useState<boolean>(false);
@@ -424,7 +479,6 @@ export const AnnouncementsDashboard: React.FC<AnnouncementsDashboardProps> = ({
     const res = await localWhatsAppService.getStatus();
     if (res.ok && res.data) {
       setWaStatus(res.data);
-      setWaServerError(null);
       if (syncSettingsFields) {
         const nextName =
           res.data.settings.meetingName || res.data.connectedAccountName || '';
@@ -440,10 +494,6 @@ export const AnnouncementsDashboard: React.FC<AnnouncementsDashboardProps> = ({
       }
     } else {
       setWaStatus(null);
-      setWaServerError(
-        res.error ||
-          'تعذر الاتصال بخادم الواتساب المحلي (http://localhost:3001). يرجى تشغيل خادم الواتساب على جهاز اللابتوب.'
-      );
     }
     setIsCheckingWaStatus(false);
     return res;
@@ -723,6 +773,9 @@ export const AnnouncementsDashboard: React.FC<AnnouncementsDashboardProps> = ({
       imageUrl: trimmedImage,
       imageMimeType: waImageMeta?.mimeType,
       imageFilename: waImageMeta?.filename,
+      jpegThumbnail: waImageMeta?.jpegThumbnail,
+      imageWidth: waImageMeta?.width,
+      imageHeight: waImageMeta?.height,
       compressImageForBudget: trimmedImage?.startsWith('data:image/')
         ? (maxDataUrlChars: number) =>
             compressImageDataUrl(trimmedImage, 2048, 0.92, maxDataUrlChars)
@@ -750,7 +803,6 @@ export const AnnouncementsDashboard: React.FC<AnnouncementsDashboardProps> = ({
     } else {
       if (res.unreachable) {
         setWaStatus(null);
-        setWaServerError(res.error || null);
       }
       setWaSendFeedback({
         type: 'error',
@@ -808,7 +860,6 @@ export const AnnouncementsDashboard: React.FC<AnnouncementsDashboardProps> = ({
     } else {
       if (res.unreachable) {
         setWaStatus(null);
-        setWaServerError(res.error || null);
       }
       setWaSettingsFeedback({
         type: 'error',
@@ -864,7 +915,6 @@ export const AnnouncementsDashboard: React.FC<AnnouncementsDashboardProps> = ({
     } else {
       if (res.unreachable) {
         setWaStatus(null);
-        setWaServerError(res.error || null);
       }
       setWaSettingsFeedback({
         type: 'error',
@@ -899,6 +949,9 @@ export const AnnouncementsDashboard: React.FC<AnnouncementsDashboardProps> = ({
         setWaImageMeta({
           filename: file.name || 'announcement.jpg',
           mimeType: waOriginal.mimeType || 'image/jpeg',
+          jpegThumbnail: waOriginal.jpegThumbnail,
+          width: waOriginal.width,
+          height: waOriginal.height,
         });
         setImageUrl(siteCrisp);
       } catch {
@@ -1236,13 +1289,6 @@ export const AnnouncementsDashboard: React.FC<AnnouncementsDashboardProps> = ({
               </button>
             </div>
           </div>
-
-          {waServerError && (
-            <div className="p-3 rounded-2xl bg-amber-50/90 border border-amber-200 text-amber-950 text-xs font-bold flex items-start gap-2">
-              <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
-              <span>{waServerError}</span>
-            </div>
-          )}
         </div>
       )}
 
@@ -2002,7 +2048,7 @@ export const AnnouncementsDashboard: React.FC<AnnouncementsDashboardProps> = ({
                   targetAudience === 'specific_person' && !selectedTargetMember
                     ? 'يرجى اختيار المخدوم أو الشخص المستهدف من القائمة أعلاه أولاً.'
                     : !waStatus?.connected
-                    ? 'زر الإرسال للواتساب معطّل لأن خادم الواتساب المحلي غير متصل — شغّل الخادم على جهاز اللابتوب ثم اضغط تحديث الحالة.'
+                    ? null
                     : waStatus.isSending || isSendingWhatsApp
                     ? 'توجد عملية إرسال واتساب جارية حالياً في الخلفية، يرجى الانتظار حتى انتهائها.'
                     : targetWhatsAppUsers.length === 0
