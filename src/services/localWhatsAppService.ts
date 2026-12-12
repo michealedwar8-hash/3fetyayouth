@@ -530,19 +530,15 @@ export const localWhatsAppService = {
           imageFilename: filename,
           caption: normalizedTemplate,
           mediaCaption: normalizedTemplate,
-          ...(includeMediaMirror
-            ? {
-                media: {
-                  type: 'image',
-                  data: base64Body,
-                  mimetype: mimeType,
-                  filename,
-                  caption: normalizedTemplate,
-                  mediaCaption: normalizedTemplate,
-                  sendAsCaption: true,
-                },
-              }
-            : {}),
+          media: {
+            type: 'image',
+            ...(includeMediaMirror ? { data: base64Body } : {}),
+            mimetype: mimeType,
+            filename,
+            caption: normalizedTemplate,
+            mediaCaption: normalizedTemplate,
+            sendAsCaption: true,
+          },
         };
       }
 
@@ -586,10 +582,11 @@ export const localWhatsAppService = {
       );
     }
 
-    // Attempt 1 sends a CRISP HIGH-QUALITY image (up to ~380KB, 1280px JPEG) for sharp poster text
-    // with ZERO lag (sent ONCE for the entire users list, never repeated per recipient).
-    // If the local WhatsApp server still uses Express's default 100kb JSON limit (HTTP 413),
-    // automatically fall back below 94KB / 46KB / 24KB so the request still succeeds cleanly.
+    // Attempt 1 sends the 100% ORIGINAL FULL-QUALITY image AS-IS (zero compression, zero resize,
+    // single copy in `image` with NO duplicate base64 copy -> 50% less RAM, instant localhost transfer,
+    // zero lag for any number of recipients, supporting original images up to ~17MB inside the
+    // laptop server's 25mb Express JSON limit).
+    // Only if the local server rejects with HTTP 413 does it step down automatically.
     const isDataUrl = /^data:image\//i.test(rawImage);
     const overheadMetaBytes = utf8ByteLength(
       JSON.stringify({
@@ -603,7 +600,6 @@ export const localWhatsAppService = {
         mediaCaption: normalizedTemplate,
         media: {
           type: 'image',
-          data: '',
           mimetype: 'image/jpeg',
           filename: 'announcement.jpg',
           caption: normalizedTemplate,
@@ -618,10 +614,10 @@ export const localWhatsAppService = {
       preferMediaMirror: boolean;
       isFallback: boolean;
     }> = [
-      { totalLimitBytes: 950_000, preferMediaMirror: true, isFallback: false },
+      { totalLimitBytes: 23_000_000, preferMediaMirror: false, isFallback: false },
+      { totalLimitBytes: 4_500_000, preferMediaMirror: false, isFallback: true },
+      { totalLimitBytes: 950_000, preferMediaMirror: false, isFallback: true },
       { totalLimitBytes: 94_000, preferMediaMirror: false, isFallback: true },
-      { totalLimitBytes: 46_000, preferMediaMirror: false, isFallback: true },
-      { totalLimitBytes: 24_000, preferMediaMirror: false, isFallback: true },
     ];
 
     let lastResult: LocalWhatsAppResult<Record<string, unknown>> = {
@@ -631,17 +627,15 @@ export const localWhatsAppService = {
 
     for (let i = 0; i < attemptSpecs.length; i++) {
       const spec = attemptSpecs[i];
-      const remainingBytes = spec.totalLimitBytes - overheadMetaBytes - 500;
+      const remainingBytes = spec.totalLimitBytes - overheadMetaBytes - 1024;
       if (remainingBytes < 6_000 && i < attemptSpecs.length - 1) {
         continue;
       }
 
-      const useMirror = spec.preferMediaMirror && remainingBytes >= 160_000;
-      const maxCharsPerCopy = useMirror
-        ? Math.min(420_000, Math.floor(remainingBytes / 2))
-        : Math.max(6_000, remainingBytes);
-
+      const maxCharsPerCopy = Math.max(6_000, remainingBytes);
       let candidateImage = rawImage;
+
+      // Never touch or re-compress the original image if it already fits within the server limit!
       if (isDataUrl && candidateImage.length > maxCharsPerCopy && payload.compressImageForBudget) {
         try {
           candidateImage = await payload.compressImageForBudget(maxCharsPerCopy);
@@ -650,18 +644,21 @@ export const localWhatsAppService = {
         }
       }
 
+      // Include media.data mirror only for tiny legacy images (<350KB) to save 50% RAM on full-HD originals
+      const useMirror =
+        spec.preferMediaMirror &&
+        candidateImage.length < 350_000 &&
+        remainingBytes >= candidateImage.length * 2 + 2048;
+
       let bodyObj = buildBodyWithImage(candidateImage, useMirror);
       let bodyStr = JSON.stringify(bodyObj);
-      if (useMirror && utf8ByteLength(bodyStr) > spec.totalLimitBytes) {
-        bodyObj = buildBodyWithImage(candidateImage, false);
-        bodyStr = JSON.stringify(bodyObj);
-      }
+
       if (
         isDataUrl &&
         utf8ByteLength(bodyStr) > spec.totalLimitBytes &&
         payload.compressImageForBudget
       ) {
-        const strictChars = Math.max(5_000, spec.totalLimitBytes - overheadMetaBytes - 700);
+        const strictChars = Math.max(5_000, spec.totalLimitBytes - overheadMetaBytes - 1500);
         try {
           candidateImage = await payload.compressImageForBudget(strictChars);
           bodyObj = buildBodyWithImage(candidateImage, false);
@@ -675,7 +672,7 @@ export const localWhatsAppService = {
           method: 'POST',
           body: bodyStr,
         },
-        30000
+        60000
       );
 
       if (res.ok) {

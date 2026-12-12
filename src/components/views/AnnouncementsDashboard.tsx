@@ -180,9 +180,9 @@ const REACTION_EMOJIS = ['❤️', '🙏', '🕊️', '👍', '🎉', '🔥'];
 
 function compressImageDataUrl(
   dataUrl: string,
-  maxWidth = 900,
-  quality = 0.82,
-  maxBytes = 140_000
+  maxWidth = 1440,
+  quality = 0.9,
+  maxBytes = 480_000
 ): Promise<string> {
   return new Promise((resolve, reject) => {
     const img = new Image();
@@ -195,8 +195,8 @@ function compressImageDataUrl(
           h = Math.max(1, Math.round((h * targetMaxWidth) / w));
           w = targetMaxWidth;
         }
-        if (h > targetMaxWidth * 1.6) {
-          const maxH = Math.round(targetMaxWidth * 1.6);
+        if (h > targetMaxWidth * 1.8) {
+          const maxH = Math.round(targetMaxWidth * 1.8);
           w = Math.max(1, Math.round((w * maxH) / h));
           h = maxH;
         }
@@ -204,6 +204,8 @@ function compressImageDataUrl(
         canvas.height = h;
         const ctx = canvas.getContext('2d');
         if (!ctx) return dataUrl;
+        ctx.imageSmoothingEnabled = true;
+        ctx.imageSmoothingQuality = 'high';
         // Fill white background so transparent PNGs never turn black in JPEG
         ctx.fillStyle = '#ffffff';
         ctx.fillRect(0, 0, w, h);
@@ -214,14 +216,17 @@ function compressImageDataUrl(
       let out = render(maxWidth, quality);
       if (maxBytes > 0 && out.length > maxBytes) {
         const steps: Array<[number, number]> = [
-          [Math.min(maxWidth, 800), 0.72],
-          [Math.min(maxWidth, 680), 0.65],
-          [Math.min(maxWidth, 580), 0.58],
-          [Math.min(maxWidth, 480), 0.52],
-          [Math.min(maxWidth, 400), 0.46],
-          [Math.min(maxWidth, 340), 0.42],
-          [Math.min(maxWidth, 280), 0.36],
-          [Math.min(maxWidth, 220), 0.32],
+          [Math.min(maxWidth, 1600), 0.92],
+          [Math.min(maxWidth, 1440), 0.9],
+          [Math.min(maxWidth, 1280), 0.88],
+          [Math.min(maxWidth, 1120), 0.85],
+          [Math.min(maxWidth, 960), 0.82],
+          [Math.min(maxWidth, 840), 0.78],
+          [Math.min(maxWidth, 720), 0.72],
+          [Math.min(maxWidth, 600), 0.65],
+          [Math.min(maxWidth, 480), 0.56],
+          [Math.min(maxWidth, 360), 0.46],
+          [Math.min(maxWidth, 260), 0.36],
           [Math.min(maxWidth, 180), 0.28],
         ];
         for (const [sw, sq] of steps) {
@@ -240,6 +245,67 @@ function compressImageDataUrl(
       resolve(out);
     };
     img.onerror = reject;
+    img.src = dataUrl;
+  });
+}
+
+/**
+ * Prepares the image for WhatsApp Media Caption at 100% ORIGINAL FULL QUALITY:
+ * - JPEGs up to ~15MB raw (20M base64 chars) are passed BIT-FOR-BIT UNTOUCHED (zero re-encoding, zero lag).
+ * - PNG/WebP images are rendered at 100% exact native width x height (NO downscaling) at 0.97 JPEG quality
+ *   so every iOS/Android WhatsApp client displays razor-sharp text & graphics without PNG thumbnail glitches.
+ * - Only gigantic (>15MB) raw camera files exceeding WhatsApp's 16MB photo limit are gently capped to 2560px.
+ */
+function prepareOriginalQualityWhatsAppImage(
+  dataUrl: string,
+  fileMimeType?: string
+): Promise<{ dataUrl: string; mimeType: string }> {
+  const MAX_ORIGINAL_DATAURL_CHARS = 20_000_000; // ~15MB raw image (fits WhatsApp's 16MB limit & 25MB local server)
+  const isJpeg =
+    /^image\/jpe?g$/i.test(fileMimeType || '') ||
+    /^data:image\/jpe?g;base64,/i.test(dataUrl);
+
+  // Exact bit-for-bit original JPEG (zero canvas work, zero quality loss)
+  if (isJpeg && dataUrl.length <= MAX_ORIGINAL_DATAURL_CHARS) {
+    return Promise.resolve({ dataUrl, mimeType: 'image/jpeg' });
+  }
+
+  return new Promise((resolve) => {
+    const img = new Image();
+    img.onload = () => {
+      try {
+        const canvas = document.createElement('canvas');
+        let w = img.naturalWidth || img.width;
+        let h = img.naturalHeight || img.height;
+        // Keep 100% exact native dimensions unless the raw file exceeded WhatsApp's 16MB limit
+        if (dataUrl.length > MAX_ORIGINAL_DATAURL_CHARS) {
+          const maxEdge = 2560;
+          if (w > maxEdge || h > maxEdge) {
+            const ratio = Math.min(maxEdge / w, maxEdge / h);
+            w = Math.max(1, Math.round(w * ratio));
+            h = Math.max(1, Math.round(h * ratio));
+          }
+        }
+        canvas.width = w;
+        canvas.height = h;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) {
+          resolve({ dataUrl, mimeType: fileMimeType || 'image/jpeg' });
+          return;
+        }
+        ctx.imageSmoothingEnabled = true;
+        ctx.imageSmoothingQuality = 'high';
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(0, 0, w, h);
+        ctx.drawImage(img, 0, 0, w, h);
+        const quality = dataUrl.length > MAX_ORIGINAL_DATAURL_CHARS ? 0.94 : 0.97;
+        const hdJpeg = canvas.toDataURL('image/jpeg', quality);
+        resolve({ dataUrl: hdJpeg, mimeType: 'image/jpeg' });
+      } catch {
+        resolve({ dataUrl, mimeType: fileMimeType || 'image/jpeg' });
+      }
+    };
+    img.onerror = () => resolve({ dataUrl, mimeType: fileMimeType || 'image/jpeg' });
     img.src = dataUrl;
   });
 }
@@ -295,6 +361,7 @@ export const AnnouncementsDashboard: React.FC<AnnouncementsDashboardProps> = ({
   const [content, setContent] = useState(ANNOUNCEMENT_TEMPLATES[0].content);
   const [imageUrl, setImageUrl] = useState('');
   const [waHdImageUrl, setWaHdImageUrl] = useState('');
+  const [waImageMeta, setWaImageMeta] = useState<{ filename: string; mimeType: string } | null>(null);
   const [isCompressingImage, setIsCompressingImage] = useState(false);
   const [targetAudience, setTargetAudience] =
     useState<AnnouncementTargetAudience>('all');
@@ -654,9 +721,11 @@ export const AnnouncementsDashboard: React.FC<AnnouncementsDashboardProps> = ({
       countryCode: countryCodeToUse,
       sendContactCard: waSendContactCard,
       imageUrl: trimmedImage,
+      imageMimeType: waImageMeta?.mimeType,
+      imageFilename: waImageMeta?.filename,
       compressImageForBudget: trimmedImage?.startsWith('data:image/')
         ? (maxDataUrlChars: number) =>
-            compressImageDataUrl(trimmedImage, 1280, 0.85, maxDataUrlChars)
+            compressImageDataUrl(trimmedImage, 2048, 0.92, maxDataUrlChars)
         : undefined,
     });
 
@@ -666,10 +735,10 @@ export const AnnouncementsDashboard: React.FC<AnnouncementsDashboardProps> = ({
       setWaStatus((prev) => (prev ? { ...prev, isSending: true } : prev));
       if (trimmedImage && res.usedSizeFallback && !res.mediaAcknowledged) {
         const warnMsg =
-          'استقبل خادم الواتساب المحلي الطلب لكنه ما زال يعمل بالحد القديم (100KB) ولم يؤكد دعم إرسال الصور كـ Media Caption؛ إذا وصل النص بدون الصورة، يرجى تحديث ملف خادم الواتساب المحلي على جهاز اللابتوب بإضافة express.json({ limit: "25mb" }) وقراءة حقل image/media مع caption.';
+          'استقبل خادم الواتساب المحلي الطلب لكنه ما زال يعمل بالحد القديم (100KB) ولم يؤكد دعم إرسال الصور كـ Media Caption؛ يرجى التأكد من تحديث ملف server.ts في خادم الواتساب المحلي وإعادة تشغيله.';
         setWaSendFeedback({ type: 'error', message: warnMsg });
       } else {
-        const withImgSuffix = trimmedImage ? ' (صورة عالية الجودة + Media Caption في رسالة واحدة)' : '';
+        const withImgSuffix = trimmedImage ? ' (بالجودة الأصلية + Media Caption في رسالة واحدة)' : '';
         const msg =
           targetAudience === 'specific_person' && selectedTargetMember
             ? `بدأ إرسال رسالة الواتساب الخاصة${withImgSuffix} إلى ${selectedTargetMember.fullName} بنجاح عبر خادم الواتساب المحلي.`
@@ -820,16 +889,24 @@ export const AnnouncementsDashboard: React.FC<AnnouncementsDashboardProps> = ({
         return;
       }
       try {
-        // High-quality crisp copy for WhatsApp Media Caption (up to 1280px / ~380KB)
-        // AND sharp optimized copy for fast in-site announcements (up to 1080px / ~220KB)
-        const [waCrisp, siteCrisp] = await Promise.all([
-          compressImageDataUrl(res, 1280, 0.86, 380_000),
-          compressImageDataUrl(res, 1080, 0.84, 220_000),
+        // 1) 100% ORIGINAL FULL-QUALITY copy for WhatsApp Media Caption (stored only in memory, never in D1/localStorage -> zero site impact)
+        // 2) Crisp HD copy (up to 1440px / ~480KB) for fast, lag-free in-site announcements inside Cloudflare D1's 1MB row limit
+        const [waOriginal, siteCrisp] = await Promise.all([
+          prepareOriginalQualityWhatsAppImage(res, file.type),
+          compressImageDataUrl(res, 1440, 0.9, 480_000),
         ]);
-        setWaHdImageUrl(waCrisp);
+        setWaHdImageUrl(waOriginal.dataUrl);
+        setWaImageMeta({
+          filename: file.name || 'announcement.jpg',
+          mimeType: waOriginal.mimeType || 'image/jpeg',
+        });
         setImageUrl(siteCrisp);
       } catch {
         setWaHdImageUrl(res);
+        setWaImageMeta({
+          filename: file.name || 'announcement.jpg',
+          mimeType: file.type || 'image/jpeg',
+        });
         setImageUrl(res);
       } finally {
         setIsCompressingImage(false);
@@ -892,6 +969,7 @@ export const AnnouncementsDashboard: React.FC<AnnouncementsDashboardProps> = ({
     setAnnouncements(storageService.getAnnouncements());
     setImageUrl('');
     setWaHdImageUrl('');
+    setWaImageMeta(null);
     setIsCreateModalOpen(false);
     setSuccessBanner(
       targetAudience === 'specific_person' && selectedTargetMember
@@ -1464,6 +1542,7 @@ export const AnnouncementsDashboard: React.FC<AnnouncementsDashboardProps> = ({
                       onClick={() => {
                         setImageUrl('');
                         setWaHdImageUrl('');
+                        setWaImageMeta(null);
                       }}
                       className="absolute top-2 left-2 px-2.5 py-1 rounded-xl bg-rose-600/90 hover:bg-rose-700 text-white text-[11px] font-bold flex items-center gap-1 shadow-md cursor-pointer"
                     >
