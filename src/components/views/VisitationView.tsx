@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useRef, useMemo } from 'react';
-import { Registrant, SpecialAssignment, SpecialVisitedRecord, UserRole, VisitationNote } from '../../types';
+import { AttendanceRecord, MeetingHolidayEntry, Registrant, SpecialAssignment, SpecialVisitedRecord, UserRole, VisitationNote } from '../../types';
 import { 
   storageService, 
   safeStorage, 
@@ -14,6 +14,7 @@ import {
   buildSpecialAssignmentUrl
 } from '../../services/storageService';
 import { getBaseMemberId, isCloudflareRealtimeConnected } from '../../cloudflareDb';
+import { computeMemberAttendanceRegularityMap } from '../../utils/attendanceRegularity';
 import { WhatsAppSelectorModal } from '../WhatsAppSelectorModal';
 import { 
   Phone, 
@@ -44,7 +45,9 @@ import {
   Check,
   Link2,
   ExternalLink,
-  ListChecks
+  ListChecks,
+  ArrowRight,
+  ChevronLeft
 } from 'lucide-react';
 
 interface VisitationViewProps {
@@ -177,6 +180,13 @@ export const VisitationView: React.FC<VisitationViewProps> = ({
   // Special assignments & isolated Special Visitation database state
   const [specialAssignments, setSpecialAssignments] = useState<SpecialAssignment[]>(() => storageService.getSpecialAssignments());
   const [specialVisitedMap, setSpecialVisitedMap] = useState<Record<string, SpecialVisitedRecord>>(() => storageService.getSpecialVisitedMembers());
+  // Live attendance & holidays state for real-time regularity badges
+  const [attendanceRecords, setAttendanceRecords] = useState<AttendanceRecord[]>(() => storageService.getAttendanceRecords());
+  const [meetingHolidays, setMeetingHolidays] = useState<Record<string, MeetingHolidayEntry>>(() => storageService.getMeetingHolidays());
+  const [isAttendanceSessionActive, setIsAttendanceSessionActive] = useState<boolean>(() => Boolean(storageService.getAttendanceSession()?.isActive));
+  // Master-Detail selection & mobile drill-down state for Special Visitation Assignments
+  const [selectedSpecialAssignmentId, setSelectedSpecialAssignmentId] = useState<string | null>(null);
+  const [mobileSpecialDetailOpen, setMobileSpecialDetailOpen] = useState<boolean>(false);
   // Optimistic visited state for instantaneous 0ms feedback in General Visitation
   const [optimisticGeneralVisited, setOptimisticGeneralVisited] = useState<Record<string, { isVisited: boolean; visitedBy?: string; visitedAt?: string }>>({});
 
@@ -262,10 +272,26 @@ export const VisitationView: React.FC<VisitationViewProps> = ({
     onRefreshRef.current = onRefresh;
   }, [onRefresh]);
 
+  const computeAttendanceSig = (records: AttendanceRecord[]) => {
+    if (!records || records.length === 0) return '0';
+    let hash = records.length;
+    for (let i = 0; i < records.length; i++) {
+      const r = records[i];
+      const s = `${r?.registrantId || ''}|${r?.date || ''}`;
+      for (let j = 0; j < s.length; j++) {
+        hash = ((hash << 5) - hash + s.charCodeAt(j)) | 0;
+      }
+    }
+    return `${records.length}:${hash}`;
+  };
+
   const lastSyncedAsgnSigRef = useRef<string>(JSON.stringify(specialAssignments));
   const lastSyncedVisitedSigRef = useRef<string>(JSON.stringify(specialVisitedMap));
   const lastSyncedNotesSigRef = useRef<string>(JSON.stringify(visitationNotes));
   const lastSyncedModeRef = useRef<'general' | 'special'>(communityVisitationMode);
+  const lastSyncedAttSigRef = useRef<string>(computeAttendanceSig(attendanceRecords));
+  const lastSyncedHolidaysSigRef = useRef<string>(JSON.stringify(meetingHolidays));
+  const lastSyncedSessionActiveRef = useRef<boolean>(isAttendanceSessionActive);
 
   // Sync state from localStorage ONLY when serialized snapshot actually changes (zero flicker / zero redundant renders)
   const syncLocalVisitationStateIfChanged = (allowTabAutoSwitch = false) => {
@@ -297,6 +323,26 @@ export const VisitationView: React.FC<VisitationViewProps> = ({
       if (allowTabAutoSwitch && !isOwnerOrManager) {
         setActiveTab(prev => (prev === 'notes_log' && isResponsibleLeader ? 'notes_log' : nextMode));
       }
+    }
+
+    const nextAttendance = storageService.getAttendanceRecords();
+    const attSig = computeAttendanceSig(nextAttendance);
+    if (attSig !== lastSyncedAttSigRef.current) {
+      lastSyncedAttSigRef.current = attSig;
+      setAttendanceRecords(nextAttendance);
+    }
+
+    const nextHolidays = storageService.getMeetingHolidays();
+    const holSig = JSON.stringify(nextHolidays);
+    if (holSig !== lastSyncedHolidaysSigRef.current) {
+      lastSyncedHolidaysSigRef.current = holSig;
+      setMeetingHolidays(nextHolidays);
+    }
+
+    const nextSessionActive = Boolean(storageService.getAttendanceSession()?.isActive);
+    if (nextSessionActive !== lastSyncedSessionActiveRef.current) {
+      lastSyncedSessionActiveRef.current = nextSessionActive;
+      setIsAttendanceSessionActive(nextSessionActive);
     }
   };
 
@@ -388,6 +434,18 @@ export const VisitationView: React.FC<VisitationViewProps> = ({
     }
     return map;
   }, [visitationNotes]);
+
+  // O(N + R) memoized live attendance regularity map (updates instantly on attendance/holiday changes)
+  const attendanceRegularityMap = useMemo(
+    () =>
+      computeMemberAttendanceRegularityMap(
+        registrants,
+        attendanceRecords,
+        meetingHolidays,
+        isAttendanceSessionActive
+      ),
+    [registrants, attendanceRecords, meetingHolidays, isAttendanceSessionActive]
+  );
 
   // Filter General Visitation list - STRICTLY makhdomeen only (never servants or leaders)
   const generalList = useMemo(() => {
@@ -569,6 +627,7 @@ export const VisitationView: React.FC<VisitationViewProps> = ({
       lastSyncedAsgnSigRef.current = JSON.stringify(next);
       return next;
     });
+    setSelectedSpecialAssignmentId(newAsgn.id);
 
     setShowNewAssignmentModal(false);
     setSelectedServantId('');
@@ -943,6 +1002,7 @@ export const VisitationView: React.FC<VisitationViewProps> = ({
                   const isVisited = opt !== undefined ? opt.isVisited : Boolean(youth.isVisitedGeneral);
                   const visitedBy = opt !== undefined ? opt.visitedBy : (youth.lastVisitedBy || 'أحد الخدام');
                   const visitedAt = opt !== undefined ? opt.visitedAt : youth.lastVisitedAt;
+                  const regularity = attendanceRegularityMap.get(youth.id) || attendanceRegularityMap.get(getBaseMemberId(youth.id));
 
                   return (
                     <div 
@@ -994,6 +1054,15 @@ export const VisitationView: React.FC<VisitationViewProps> = ({
                               <h4 className="text-sm font-black text-slate-900 select-none">
                                 {youth.fullName}
                               </h4>
+                            )}
+                            {regularity && (
+                              <span
+                                title={regularity.tooltip}
+                                className={`inline-flex items-center gap-1.5 text-[11px] font-bold px-2 py-0.5 rounded-lg border whitespace-nowrap ${regularity.badgeClass}`}
+                              >
+                                <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${regularity.dotClass}`} />
+                                <span>{regularity.label}</span>
+                              </span>
                             )}
                             {isVisited && (
                               <span className="text-[10px] bg-emerald-100 text-emerald-800 font-black px-2 py-0.5 rounded-full border border-emerald-300 shadow-2xs">
@@ -1240,389 +1309,625 @@ export const VisitationView: React.FC<VisitationViewProps> = ({
               );
             }
 
-            return (
-              <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-                {visibleSpecialAssignments.map((assignment) => {
-                  const assignedIdSet = new Set<string>();
-                  (assignment.assignedMemberIds || []).forEach(aid => {
-                    const base = getBaseMemberId(aid);
-                    const bare = base.replace(/^reg_member_/, '');
-                    assignedIdSet.add(aid);
-                    if (base) assignedIdSet.add(base);
-                    if (bare) assignedIdSet.add(bare);
-                  });
-                  const assignedYouths = registrants.filter(r => {
-                    if (r.role !== 'member' || NON_MEMBER_ROLES.has(r.role) || r.status === 'cancelled') return false;
-                    const base = getBaseMemberId(r.id);
-                    const bare = base.replace(/^reg_member_/, '');
-                    const orig = (r as any).originalId ? getBaseMemberId(String((r as any).originalId)) : '';
-                    return assignedIdSet.has(r.id) || assignedIdSet.has(base) || assignedIdSet.has(bare) || (orig && assignedIdSet.has(orig));
-                  });
-                  const now = Date.now();
-                  const end = new Date(assignment.endDate).getTime();
-                  const diffDays = Math.ceil((end - now) / (1000 * 60 * 60 * 24));
-                  const isExpired = diffDays <= 0;
-                  const completedIds = assignment.completedMemberIds || [];
-                  const completedSet = new Set<string>();
-                  completedIds.forEach(cid => {
-                    const base = getBaseMemberId(cid);
-                    completedSet.add(cid);
-                    if (base) completedSet.add(base);
-                    if (base) completedSet.add(base.replace(/^reg_member_/, ''));
-                  });
-                  const completedCount = assignedYouths.filter(y => completedSet.has(y.id) || completedSet.has(getBaseMemberId(y.id))).length;
-                  const progressPercent = assignedYouths.length > 0 ? Math.round((completedCount / assignedYouths.length) * 100) : 0;
-                  const servantRecord = registrants.find(
-                    r =>
-                      r.id === assignment.servantId ||
-                      getBaseMemberId(r.id) === getBaseMemberId(assignment.servantId) ||
-                      (r.fullName && assignment.servantName && r.fullName.trim() === assignment.servantName.trim())
-                  );
-                  const officialSpecialUrl = buildSpecialAssignmentUrl(
-                    assignment,
-                    servantRecord?.uniqueCode || assignment.servantId,
-                    servantRecord?.role,
-                    false
-                  );
-                  const previewSpecialUrl = buildSpecialAssignmentUrl(
-                    assignment,
-                    servantRecord?.uniqueCode || assignment.servantId,
-                    servantRecord?.role,
-                    true
-                  );
+            // Precompute derived metrics for every visible assignment once
+            const enrichedAssignments = visibleSpecialAssignments.map((assignment) => {
+              const assignedIdSet = new Set<string>();
+              (assignment.assignedMemberIds || []).forEach(aid => {
+                const base = getBaseMemberId(aid);
+                const bare = base.replace(/^reg_member_/, '');
+                assignedIdSet.add(aid);
+                if (base) assignedIdSet.add(base);
+                if (bare) assignedIdSet.add(bare);
+              });
+              const assignedYouths = registrants.filter(r => {
+                if (r.role !== 'member' || NON_MEMBER_ROLES.has(r.role) || r.status === 'cancelled') return false;
+                const base = getBaseMemberId(r.id);
+                const bare = base.replace(/^reg_member_/, '');
+                const orig = (r as any).originalId ? getBaseMemberId(String((r as any).originalId)) : '';
+                return assignedIdSet.has(r.id) || assignedIdSet.has(base) || assignedIdSet.has(bare) || (orig && assignedIdSet.has(orig));
+              });
+              const now = Date.now();
+              const end = new Date(assignment.endDate).getTime();
+              const diffDays = Math.ceil((end - now) / (1000 * 60 * 60 * 24));
+              const isExpired = diffDays <= 0;
+              const completedIds = assignment.completedMemberIds || [];
+              const completedSet = new Set<string>();
+              completedIds.forEach(cid => {
+                const base = getBaseMemberId(cid);
+                completedSet.add(cid);
+                if (base) completedSet.add(base);
+                if (base) completedSet.add(base.replace(/^reg_member_/, ''));
+              });
+              const completedCount = assignedYouths.filter(y => {
+                const base = getBaseMemberId(y.id);
+                const bare = base.replace(/^reg_member_/, '');
+                return completedSet.has(y.id) || completedSet.has(base) || completedSet.has(bare);
+              }).length;
+              const progressPercent = assignedYouths.length > 0 ? Math.round((completedCount / assignedYouths.length) * 100) : 0;
+              const servantRecord = registrants.find(
+                r =>
+                  r.id === assignment.servantId ||
+                  getBaseMemberId(r.id) === getBaseMemberId(assignment.servantId) ||
+                  (r.fullName && assignment.servantName && r.fullName.trim() === assignment.servantName.trim())
+              );
+              const officialSpecialUrl = buildSpecialAssignmentUrl(
+                assignment,
+                servantRecord?.uniqueCode || assignment.servantId,
+                servantRecord?.role,
+                false
+              );
+              const previewSpecialUrl = buildSpecialAssignmentUrl(
+                assignment,
+                servantRecord?.uniqueCode || assignment.servantId,
+                servantRecord?.role,
+                true
+              );
 
-                  return (
-                    <div 
-                      key={assignment.id}
-                      className={`bg-white rounded-3xl p-5 border shadow-xs flex flex-col justify-between transition-all ${
-                        isExpired ? 'border-amber-300 bg-amber-50/20' : 'border-slate-200/80 hover:shadow-md'
-                      }`}
-                    >
-                      <div>
-                        {/* Assignment Top Header */}
-                        <div className="flex items-start justify-between pb-3 border-b border-slate-100">
-                          <div>
-                            <div className="flex items-center gap-2 flex-wrap">
-                              <span className="text-xs bg-emerald-100 text-emerald-800 font-bold px-2.5 py-0.5 rounded-full">
-                                الخادم المكلف: {assignment.servantName}
-                              </span>
-                              <span className={`text-[10px] font-bold px-2 py-0.5 rounded-full ${
+              return {
+                assignment,
+                assignedYouths,
+                diffDays,
+                isExpired,
+                completedSet,
+                completedCount,
+                progressPercent,
+                servantRecord,
+                officialSpecialUrl,
+                previewSpecialUrl
+              };
+            });
+
+            // Auto-select first servant when none is selected yet or when the previous selection was removed
+            const activeItem =
+              enrichedAssignments.find((item) => item.assignment.id === selectedSpecialAssignmentId) ||
+              enrichedAssignments[0];
+            const showMasterSidebar = isOwnerOrManager || enrichedAssignments.length > 1;
+
+            const renderDetailPanel = (item: typeof enrichedAssignments[number]) => {
+              const {
+                assignment,
+                assignedYouths,
+                diffDays,
+                isExpired,
+                completedSet,
+                completedCount,
+                progressPercent,
+                servantRecord,
+                officialSpecialUrl,
+                previewSpecialUrl
+              } = item;
+
+              return (
+                <div
+                  className={`bg-white rounded-2xl border shadow-xs overflow-hidden flex flex-col ${
+                    isExpired ? 'border-amber-300' : 'border-slate-200/90'
+                  }`}
+                >
+                  {/* Mobile Back Button Bar */}
+                  {showMasterSidebar && (
+                    <div className="lg:hidden px-4 py-3 bg-slate-50 border-b border-slate-200/80 flex items-center justify-between gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setMobileSpecialDetailOpen(false)}
+                        className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-white border border-slate-300 text-slate-800 hover:bg-slate-100 text-xs font-black transition cursor-pointer whitespace-nowrap shrink-0"
+                      >
+                        <ArrowRight className="w-4 h-4 text-emerald-700" />
+                        <span>رجوع لقائمة الخدام</span>
+                      </button>
+                      <span className="text-xs font-bold text-slate-500 truncate">
+                        تفاصيل تكليف {assignment.servantName}
+                      </span>
+                    </div>
+                  )}
+
+                  {/* Section 1: Organized Header */}
+                  <div className={`p-4 sm:p-5 border-b border-slate-100 space-y-3.5 ${isExpired ? 'bg-amber-50/30' : 'bg-white'}`}>
+                    <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-3">
+                      <div className="flex items-start gap-3 min-w-0">
+                        <div className="w-11 h-11 rounded-2xl bg-emerald-50 border border-emerald-200 text-emerald-800 font-black text-base flex items-center justify-center shrink-0 overflow-hidden">
+                          {servantRecord?.photoUrl && servantRecord.photoUrl.trim() !== '' ? (
+                            <img
+                              src={servantRecord.photoUrl}
+                              alt={assignment.servantName}
+                              referrerPolicy="no-referrer"
+                              className="w-full h-full object-cover"
+                            />
+                          ) : (
+                            <span>{(assignment.servantName || 'خ').charAt(0)}</span>
+                          )}
+                        </div>
+
+                        <div className="min-w-0 space-y-1">
+                          <div className="flex items-center gap-2 flex-wrap">
+                            <h4 className="text-base sm:text-lg font-black text-slate-900 truncate">
+                              {assignment.servantName}
+                            </h4>
+                            <span
+                              className={`text-[11px] font-bold px-2 py-0.5 rounded-md ${
                                 assignment.selectionMode === 'manual'
-                                  ? 'bg-indigo-100 text-indigo-800'
-                                  : 'bg-teal-100 text-teal-800'
-                              }`}>
-                                {assignment.selectionMode === 'manual' ? 'اختيار يدوي' : 'عشوائي بالسيستم'}
+                                  ? 'bg-indigo-50 text-indigo-800 border border-indigo-200/80'
+                                  : 'bg-teal-50 text-teal-800 border border-teal-200/80'
+                              }`}
+                            >
+                              {assignment.selectionMode === 'manual' ? 'اختيار يدوي' : 'عشوائي بالسيستم'}
+                            </span>
+                          </div>
+
+                          <div className="flex items-center flex-wrap gap-x-2 gap-y-1 text-xs text-slate-600 font-medium tabular-nums">
+                            <span>المدة: <strong className="text-slate-800">{assignment.periodDays} يوم</strong></span>
+                            <span aria-hidden="true" className="text-slate-300">·</span>
+                            <span>ينتهي في: <strong className="text-slate-800">{new Date(assignment.endDate).toLocaleDateString('ar-EG')}</strong></span>
+                            <span aria-hidden="true" className="text-slate-300">·</span>
+                            {isExpired ? (
+                              <span className="text-red-700 font-bold">انتهت الفترة (يرجى التدوير)</span>
+                            ) : (
+                              <span className="text-blue-700 font-bold inline-flex items-center gap-1">
+                                <Clock className="w-3.5 h-3.5 shrink-0" />
+                                <span>متبقي {diffDays} يوم</span>
                               </span>
-                              {isExpired ? (
-                                <span className="text-[10px] bg-red-100 text-red-700 font-bold px-2 py-0.5 rounded-full">
-                                  انتهت الفترة (يرجى التدوير)
-                                </span>
+                            )}
+                          </div>
+                        </div>
+                      </div>
+
+                      {/* Owner / Manager Actions */}
+                      {isOwnerOrManager && (
+                        <div className="flex items-center gap-1.5 flex-wrap sm:flex-nowrap shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => handleOpenEditAssignment(assignment)}
+                            className="px-3 py-2 rounded-xl bg-indigo-50 hover:bg-indigo-100 text-indigo-800 font-bold text-xs flex items-center gap-1.5 transition border border-indigo-200 cursor-pointer whitespace-nowrap shrink-0"
+                            title="تعديل قائمة المخدومين أو المدة وتغيير الرابط تلقائياً"
+                          >
+                            <Edit3 className="w-3.5 h-3.5 text-indigo-600 shrink-0" />
+                            <span>تعديل المخدومين</span>
+                          </button>
+
+                          <button
+                            type="button"
+                            onClick={() => handleRotateAssignment(assignment.id)}
+                            className="px-3 py-2 rounded-xl bg-emerald-50 hover:bg-emerald-100 text-emerald-800 font-bold text-xs flex items-center gap-1.5 transition border border-emerald-200 cursor-pointer whitespace-nowrap shrink-0"
+                            title="تدوير واختيار مخدومين جدد عشوائياً وتغيير الرابط"
+                          >
+                            <RefreshCw className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                            <span>تدوير عشوائي</span>
+                          </button>
+
+                          <button
+                            type="button"
+                            onClick={() => {
+                              handleDeleteAssignment(assignment.id);
+                              if (enrichedAssignments.length <= 1) {
+                                setMobileSpecialDetailOpen(false);
+                              }
+                            }}
+                            className="p-2 rounded-xl text-slate-400 hover:text-red-600 hover:bg-red-50 border border-transparent hover:border-red-200 transition cursor-pointer shrink-0"
+                            title="حذف وإلغاء هذا التكليف والرابط الخاص به"
+                          >
+                            <Trash2 className="w-4 h-4" />
+                          </button>
+                        </div>
+                      )}
+                    </div>
+
+                    {/* Completion Progress Row */}
+                    <div className="space-y-1.5">
+                      <div className="flex items-center justify-between text-xs tabular-nums">
+                        <span className="font-bold text-slate-700">
+                          نسبة الإنجاز: <strong className="text-slate-900">{completedCount} من {assignedYouths.length}</strong> مخدوم
+                        </span>
+                        <span
+                          className={`font-black font-mono ${
+                            completedCount === assignedYouths.length && assignedYouths.length > 0
+                              ? 'text-emerald-700'
+                              : 'text-slate-700'
+                          }`}
+                        >
+                          {progressPercent}%
+                        </span>
+                      </div>
+                      <div className="w-full bg-slate-100 rounded-full h-2 overflow-hidden">
+                        <div
+                          className={`h-2 rounded-full transition-all duration-300 ${
+                            completedCount === assignedYouths.length && assignedYouths.length > 0
+                              ? 'bg-emerald-600'
+                              : 'bg-emerald-500'
+                          }`}
+                          style={{ width: `${progressPercent}%` }}
+                        />
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Section 2: Compact Direct Servant Link Bar (Owner / Manager) */}
+                  {isOwnerOrManager && (
+                    <div className="px-4 sm:px-5 py-3 bg-slate-900 text-white border-b border-slate-800">
+                      {officialSpecialUrl ? (
+                        <div className="flex flex-col xl:flex-row xl:items-center gap-2.5">
+                          <div className="flex items-center gap-2 flex-1 min-w-0">
+                            <span className="inline-flex items-center gap-1.5 text-[11px] font-black text-emerald-300 whitespace-nowrap shrink-0">
+                              <Link2 className="w-3.5 h-3.5 shrink-0" />
+                              <span>الرابط المباشر</span>
+                              {assignment.accessToken ? (
+                                <span className="text-[10px] font-mono text-slate-400">#{assignment.linkVersion || 1}</span>
+                              ) : null}
+                            </span>
+                            <div
+                              className="bg-slate-950/90 border border-slate-700/80 rounded-xl px-2.5 py-1.5 text-[11px] font-mono text-emerald-200 truncate select-all flex-1 min-w-0"
+                              dir="ltr"
+                              title={officialSpecialUrl}
+                            >
+                              {officialSpecialUrl}
+                            </div>
+                          </div>
+
+                          <div className="flex items-center gap-1.5 flex-wrap xl:flex-nowrap shrink-0 text-xs font-bold">
+                            <button
+                              type="button"
+                              onClick={() => handleCopyAssignmentLink(assignment, servantRecord)}
+                              className="px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white flex items-center gap-1.5 transition cursor-pointer whitespace-nowrap shrink-0"
+                            >
+                              {copiedAssignmentLinkId === assignment.id ? (
+                                <>
+                                  <Check className="w-3.5 h-3.5 shrink-0" />
+                                  <span>تم النسخ!</span>
+                                </>
                               ) : (
-                                <span className="text-[10px] bg-blue-100 text-blue-800 font-bold px-2 py-0.5 rounded-full flex items-center gap-1">
-                                  <Clock className="w-3 h-3" />
-                                  <span>متبقي {diffDays} يوم في الفترة</span>
-                                </span>
+                                <>
+                                  <Copy className="w-3.5 h-3.5 shrink-0" />
+                                  <span>نسخ الرابط</span>
+                                </>
                               )}
-                              <span className={`text-[10px] font-bold px-2 py-0.5 rounded-full ${
-                                completedCount === assignedYouths.length && assignedYouths.length > 0
-                                  ? 'bg-emerald-500 text-white'
-                                  : 'bg-purple-100 text-purple-800'
-                              }`}>
-                                اكتمل {completedCount} من {assignedYouths.length} ({progressPercent}%)
+                            </button>
+
+                            {servantRecord?.phone && (
+                              <button
+                                type="button"
+                                onClick={() => handleSendAssignmentLinkWhatsApp(assignment, servantRecord)}
+                                className="px-3 py-1.5 rounded-xl bg-teal-600 hover:bg-teal-500 text-white flex items-center gap-1.5 transition cursor-pointer whitespace-nowrap shrink-0"
+                              >
+                                <MessageCircle className="w-3.5 h-3.5 shrink-0" />
+                                <span>إرسال للخادم واتساب</span>
+                              </button>
+                            )}
+
+                            <a
+                              href={previewSpecialUrl}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="px-2.5 py-1.5 rounded-xl bg-white/10 hover:bg-white/20 border border-white/15 text-white flex items-center gap-1.5 transition whitespace-nowrap shrink-0"
+                            >
+                              <ExternalLink className="w-3.5 h-3.5 shrink-0" />
+                              <span>معاينة</span>
+                            </a>
+
+                            <button
+                              type="button"
+                              onClick={() => handleRegenerateAssignmentLink(assignment.id)}
+                              className="px-2.5 py-1.5 rounded-xl bg-amber-500/20 hover:bg-amber-500/30 border border-amber-400/40 text-amber-200 flex items-center gap-1 transition cursor-pointer whitespace-nowrap shrink-0"
+                              title="توليد رابط جديد وإلغاء الرابط السابق فوراً"
+                            >
+                              <RefreshCw className="w-3.5 h-3.5 shrink-0" />
+                              <span>تغيير الرابط</span>
+                            </button>
+                          </div>
+                        </div>
+                      ) : (
+                        <div className="flex items-center justify-between gap-2 flex-wrap">
+                          <span className="text-xs text-slate-300">
+                            هذا التكليف أنشئ قبل تفعيل الروابط المباشرة.
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => handleRegenerateAssignmentLink(assignment.id)}
+                            className="px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0"
+                          >
+                            <Link2 className="w-3.5 h-3.5" />
+                            <span>توليد رابط خاص للخادم</span>
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {/* Section 3: Assigned Members 2-Column Grid */}
+                  <div className="p-4 sm:p-5 bg-slate-50/50 space-y-3.5 flex-1">
+                    <div className="flex items-center justify-between gap-2 flex-wrap">
+                      <h5 className="text-xs sm:text-sm font-black text-slate-800">
+                        المخدومون المخصصون لهذا الخادم ({assignedYouths.length} شباب)
+                      </h5>
+                      <span className="text-xs text-slate-500 font-semibold tabular-nums">
+                        تم افتقاد {completedCount} · متبقي {Math.max(0, assignedYouths.length - completedCount)}
+                      </span>
+                    </div>
+
+                    {assignedYouths.length === 0 ? (
+                      <div className="bg-white rounded-2xl border border-slate-200/80 p-8 text-center text-xs text-slate-500 font-bold">
+                        لا يوجد مخدومون نشطون في هذا التكليف حالياً.
+                      </div>
+                    ) : (
+                      <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
+                        {assignedYouths.map((youth) => {
+                          const yBase = getBaseMemberId(youth.id);
+                          const yBare = yBase.replace(/^reg_member_/, '');
+                          const isCompleted = completedSet.has(youth.id) || completedSet.has(yBase) || completedSet.has(yBare);
+                          const compDetail =
+                            assignment.completedDetails?.[youth.id] ||
+                            assignment.completedDetails?.[yBase];
+                          const youthNotesCount = notesCountByMemberId.get(youth.id) || notesCountByMemberId.get(yBase) || 0;
+                          const regularity =
+                            attendanceRegularityMap.get(youth.id) ||
+                            attendanceRegularityMap.get(yBase) ||
+                            attendanceRegularityMap.get(yBare);
+
+                          return (
+                            <div
+                              key={youth.id}
+                              className={`rounded-2xl p-3.5 border transition flex flex-col justify-between gap-3 ${
+                                isCompleted
+                                  ? 'bg-emerald-50/70 border-emerald-300/90'
+                                  : 'bg-white border-slate-200/80 hover:border-slate-300'
+                              }`}
+                            >
+                              {/* Youth Info & Photo */}
+                              <div className="flex items-start gap-3 min-w-0">
+                                <div className="w-11 h-12 rounded-xl overflow-hidden bg-slate-100 shrink-0 flex items-center justify-center border border-slate-200">
+                                  {youth.photoUrl && youth.photoUrl.trim() !== '' ? (
+                                    <img
+                                      src={youth.photoUrl}
+                                      alt={youth.fullName}
+                                      referrerPolicy="no-referrer"
+                                      className="w-full h-full object-cover"
+                                    />
+                                  ) : (
+                                    <span className="text-xs font-black text-slate-400">
+                                      {(youth.fullName || '?').charAt(0)}
+                                    </span>
+                                  )}
+                                </div>
+
+                                <div className="min-w-0 flex-1 space-y-1">
+                                  <div className="flex items-center justify-between gap-1.5 flex-wrap">
+                                    {isCompleted ? (
+                                      <del
+                                        className="text-xs sm:text-sm font-black text-slate-400 truncate block select-none"
+                                        style={{
+                                          textDecoration: 'line-through',
+                                          textDecorationColor: '#059669',
+                                          textDecorationThickness: '2.5px',
+                                          color: '#94a3b8'
+                                        }}
+                                      >
+                                        {youth.fullName}
+                                      </del>
+                                    ) : (
+                                      <span className="text-xs sm:text-sm font-black text-slate-900 truncate block">
+                                        {youth.fullName}
+                                      </span>
+                                    )}
+
+                                    {regularity && (
+                                      <span
+                                        title={regularity.tooltip}
+                                        className={`inline-flex items-center gap-1 text-[10px] font-bold px-2 py-0.5 rounded-md border whitespace-nowrap shrink-0 ${regularity.badgeClass}`}
+                                      >
+                                        <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${regularity.dotClass}`} />
+                                        <span>{regularity.label}</span>
+                                      </span>
+                                    )}
+                                  </div>
+
+                                  <div className="flex items-center gap-2 text-[11px] text-slate-500 font-mono tabular-nums flex-wrap">
+                                    <span className="text-slate-600 font-bold">{youth.uniqueCode || '—'}</span>
+                                    <span aria-hidden="true" className="text-slate-300">·</span>
+                                    <span dir="ltr">{youth.phone}</span>
+                                  </div>
+
+                                  {isCompleted && (
+                                    <div className="pt-0.5 flex items-center gap-1 text-[10px] text-emerald-900 font-bold truncate">
+                                      <CheckCircle2 className="w-3 h-3 text-emerald-600 shrink-0" />
+                                      <span className="truncate">
+                                        تم الافتقاد بواسطة: <strong className="font-black">{compDetail?.visitedBy || assignment.servantName}</strong>
+                                      </span>
+                                    </div>
+                                  )}
+                                </div>
+                              </div>
+
+                              {/* Youth Card Action Buttons */}
+                              <div className="pt-2.5 border-t border-slate-200/70 flex items-center justify-between gap-1.5 flex-wrap">
+                                <button
+                                  type="button"
+                                  onClick={() => handleToggleSpecialVisit(assignment.id, youth.id)}
+                                  className={`px-2.5 py-1.5 rounded-xl border transition flex items-center gap-1.5 cursor-pointer text-xs font-bold whitespace-nowrap shrink-0 ${
+                                    isCompleted
+                                      ? 'bg-emerald-600 text-white border-emerald-600 shadow-2xs'
+                                      : 'bg-slate-50 text-slate-700 border-slate-300 hover:border-emerald-500 hover:text-emerald-700'
+                                  }`}
+                                  title={isCompleted ? 'تم الافتقاد ✓ (اضغط للإلغاء)' : 'اضغط لوضع علامة صح (تم افتقاده)'}
+                                >
+                                  {isCompleted ? (
+                                    <>
+                                      <CheckSquare className="w-3.5 h-3.5 text-white shrink-0" />
+                                      <span>تم الافتقاد ✓</span>
+                                    </>
+                                  ) : (
+                                    <>
+                                      <Square className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                                      <span>مربع التصحيح</span>
+                                    </>
+                                  )}
+                                </button>
+
+                                <div className="flex items-center gap-1.5 shrink-0">
+                                  <a
+                                    href={getTelLink(youth.phone)}
+                                    className="px-2 py-1.5 rounded-xl bg-blue-50 text-blue-700 hover:bg-blue-100 border border-blue-200/70 transition flex items-center gap-1 font-bold text-[11px] whitespace-nowrap"
+                                    title="اتصال هاتفي مباشر"
+                                  >
+                                    <Phone className="w-3.5 h-3.5 shrink-0" />
+                                    <span className="sm:inline md:hidden 2xl:inline">اتصال</span>
+                                  </a>
+
+                                  <a
+                                    href={getWhatsAppLink(youth.whatsapp, youth.fullName)}
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                    className="px-2 py-1.5 rounded-xl bg-emerald-600 text-white hover:bg-emerald-700 transition flex items-center gap-1 font-bold text-[11px] whitespace-nowrap"
+                                    title="محادثة واتساب مباشرة"
+                                  >
+                                    <MessageCircle className="w-3.5 h-3.5 shrink-0" />
+                                    <span className="sm:inline md:hidden 2xl:inline">واتساب</span>
+                                  </a>
+
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setSelectedMemberForNotes(youth);
+                                      setNewNoteText('');
+                                      setNoteSaveSuccess(false);
+                                    }}
+                                    className="px-2 py-1.5 rounded-xl bg-purple-50 text-purple-800 hover:bg-purple-100 border border-purple-200/80 transition cursor-pointer flex items-center gap-1 font-bold text-[11px] whitespace-nowrap"
+                                    title="إرسال ملاحظات (تصل للمسؤولين الكبار فقط 🔒)"
+                                  >
+                                    <FileText className="w-3.5 h-3.5 text-purple-700 shrink-0" />
+                                    <span className="sm:inline md:hidden 2xl:inline">ملاحظات</span>
+                                    {youthNotesCount > 0 && (
+                                      <span className="bg-purple-700 text-white font-mono text-[10px] px-1.5 rounded-full font-bold tabular-nums">
+                                        {youthNotesCount}
+                                      </span>
+                                    )}
+                                  </button>
+                                </div>
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Subtle Footer Info */}
+                  <div className="px-4 py-2.5 bg-white border-t border-slate-100 text-[11px] text-slate-400 text-center flex items-center justify-center gap-1.5">
+                    <Sparkles className="w-3 h-3 text-emerald-500 shrink-0" />
+                    <span>يتم اختيار مخدومين مختلفين عشوائياً في كل تدوير بدون تكرار نفس الأسماء.</span>
+                  </div>
+                </div>
+              );
+            };
+
+            if (!showMasterSidebar && activeItem) {
+              return <div className="w-full">{renderDetailPanel(activeItem)}</div>;
+            }
+
+            return (
+              <div className="w-full grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
+                {/* RIGHT COLUMN (RTL ~35%): Compact Scrollable Servants List */}
+                <aside
+                  className={`lg:col-span-4 lg:sticky lg:top-4 bg-white rounded-2xl border border-slate-200/90 shadow-xs overflow-hidden ${
+                    mobileSpecialDetailOpen ? 'hidden lg:block' : 'block'
+                  }`}
+                >
+                  <div className="px-4 py-3.5 border-b border-slate-100 bg-slate-50/70 flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <Users className="w-4 h-4 text-emerald-700 shrink-0" />
+                      <h4 className="text-sm font-black text-slate-900">
+                        الخدام المكلفون
+                      </h4>
+                    </div>
+                    <span className="text-xs font-mono font-black text-emerald-800 bg-emerald-100/80 px-2.5 py-0.5 rounded-lg tabular-nums">
+                      {enrichedAssignments.length}
+                    </span>
+                  </div>
+
+                  <div className="p-2.5 space-y-2 max-h-[70vh] lg:max-h-[calc(100vh-220px)] overflow-y-auto">
+                    {enrichedAssignments.map((item) => {
+                      const { assignment, assignedYouths, diffDays, isExpired, completedCount, progressPercent } = item;
+                      const isActive = activeItem?.assignment.id === assignment.id;
+
+                      return (
+                        <button
+                          key={assignment.id}
+                          type="button"
+                          onClick={() => {
+                            setSelectedSpecialAssignmentId(assignment.id);
+                            setMobileSpecialDetailOpen(true);
+                          }}
+                          className={`w-full text-right p-3.5 rounded-xl border transition-all cursor-pointer focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-emerald-500/40 space-y-2.5 ${
+                            isActive
+                              ? 'bg-emerald-50/85 border-emerald-500 ring-1 ring-emerald-500/25 shadow-xs'
+                              : isExpired
+                              ? 'bg-amber-50/30 border-amber-200/90 hover:bg-amber-50/60 hover:border-amber-300'
+                              : 'bg-white border-slate-200/80 hover:border-slate-300 hover:bg-slate-50/80'
+                          }`}
+                        >
+                          {/* Row 1: Servant Name + Selection Mode Badge */}
+                          <div className="flex items-center justify-between gap-2">
+                            <span className={`text-sm font-black truncate ${isActive ? 'text-emerald-950' : 'text-slate-900'}`}>
+                              {assignment.servantName}
+                            </span>
+                            <div className="flex items-center gap-1.5 shrink-0">
+                              <span
+                                className={`text-[10px] font-bold px-2 py-0.5 rounded-md whitespace-nowrap ${
+                                  assignment.selectionMode === 'manual'
+                                    ? 'bg-indigo-50 text-indigo-800 border border-indigo-200/70'
+                                    : 'bg-teal-50 text-teal-800 border border-teal-200/70'
+                                }`}
+                              >
+                                {assignment.selectionMode === 'manual' ? 'يدوي' : 'عشوائي'}
+                              </span>
+                              <ChevronLeft className={`w-4 h-4 lg:hidden shrink-0 ${isActive ? 'text-emerald-700' : 'text-slate-400'}`} />
+                            </div>
+                          </div>
+
+                          {/* Row 2: Progress Bar & Completion Ratio */}
+                          <div className="space-y-1">
+                            <div className="flex items-center justify-between text-[11px] tabular-nums">
+                              <span className="font-bold text-slate-600">
+                                {completedCount} من {assignedYouths.length}
+                              </span>
+                              <span className={`font-mono font-black ${progressPercent === 100 && assignedYouths.length > 0 ? 'text-emerald-700' : 'text-slate-700'}`}>
+                                {progressPercent}%
                               </span>
                             </div>
-
-                            <span className="text-xs text-slate-700 font-bold mt-1.5 block">
-                              مكلف بافتقادهم لمدة {assignment.periodDays} يوم (حتى {new Date(assignment.endDate).toLocaleDateString('ar-EG')})
-                            </span>
-
-                            {/* Progress bar */}
-                            <div className="w-full bg-slate-100 rounded-full h-1.5 mt-2 overflow-hidden">
-                              <div 
-                                className="bg-emerald-500 h-1.5 rounded-full transition-all duration-300"
+                            <div className="w-full bg-slate-200/70 rounded-full h-1.5 overflow-hidden">
+                              <div
+                                className={`h-1.5 rounded-full transition-all duration-300 ${
+                                  progressPercent === 100 && assignedYouths.length > 0 ? 'bg-emerald-600' : 'bg-emerald-500'
+                                }`}
                                 style={{ width: `${progressPercent}%` }}
                               />
                             </div>
                           </div>
 
-                          {/* Action buttons (only for owner/manager) */}
-                          {isOwnerOrManager && (
-                            <div className="flex items-center gap-1.5 shrink-0 mr-2 flex-wrap justify-end">
-                              <button
-                                type="button"
-                                onClick={() => handleOpenEditAssignment(assignment)}
-                                className="px-2.5 py-1.5 rounded-xl bg-indigo-50 hover:bg-indigo-100 text-indigo-800 font-bold text-xs flex items-center gap-1 transition border border-indigo-200 cursor-pointer"
-                                title="تعديل قائمة المخدومين أو المدة وتغيير الرابط تلقائياً"
-                              >
-                                <Edit3 className="w-3.5 h-3.5 text-indigo-600" />
-                                <span className="hidden sm:inline">تعديل المخدومين</span>
-                              </button>
-
-                              <button
-                                type="button"
-                                onClick={() => handleRotateAssignment(assignment.id)}
-                                className="px-2.5 py-1.5 rounded-xl bg-emerald-50 hover:bg-emerald-100 text-emerald-800 font-bold text-xs flex items-center gap-1 transition border border-emerald-200 cursor-pointer"
-                                title="تدوير واختيار مخدومين جدد عشوائياً وتغيير الرابط"
-                              >
-                                <RefreshCw className="w-3.5 h-3.5 text-emerald-600" />
-                                <span className="hidden sm:inline">تدوير عشوائي</span>
-                              </button>
-
-                              <button
-                                type="button"
-                                onClick={() => handleDeleteAssignment(assignment.id)}
-                                className="p-1.5 rounded-xl text-slate-400 hover:text-red-600 hover:bg-red-50 transition cursor-pointer"
-                                title="حذف وإلغاء هذا التكليف والرابط الخاص به"
-                              >
-                                <Trash2 className="w-4 h-4" />
-                              </button>
-                            </div>
-                          )}
-                        </div>
-
-                        {/* Direct Custom Servant Link Box (Owner / Manager) */}
-                        {isOwnerOrManager && (
-                          <div className="mt-3 p-3 rounded-2xl bg-slate-950 text-white border border-emerald-500/40 space-y-2.5">
-                            <div className="flex items-center justify-between gap-2 flex-wrap">
-                              <div className="flex items-center gap-1.5 text-xs font-black text-emerald-300">
-                                <Link2 className="w-3.5 h-3.5 shrink-0" />
-                                <span>الرابط الخاص المباشر للخادم (بدون كلمة مرور)</span>
-                              </div>
-                              {assignment.accessToken ? (
-                                <span className="text-[10px] font-mono bg-white/10 border border-white/15 text-slate-200 px-2 py-0.5 rounded-full">
-                                  نسخة الرابط #{assignment.linkVersion || 1}
-                                </span>
-                              ) : null}
-                            </div>
-
-                            {officialSpecialUrl ? (
-                              <>
-                                <div
-                                  className="bg-slate-900 border border-slate-800 rounded-xl px-3 py-2 text-[11px] font-mono text-emerald-200 break-all select-all"
-                                  dir="ltr"
-                                >
-                                  {officialSpecialUrl}
-                                </div>
-                                <div className="flex items-center gap-1.5 flex-wrap text-xs font-bold">
-                                  <button
-                                    type="button"
-                                    onClick={() => handleCopyAssignmentLink(assignment, servantRecord)}
-                                    className="px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white flex items-center gap-1.5 transition cursor-pointer"
-                                  >
-                                    {copiedAssignmentLinkId === assignment.id ? (
-                                      <>
-                                        <Check className="w-3.5 h-3.5" />
-                                        <span>تم النسخ!</span>
-                                      </>
-                                    ) : (
-                                      <>
-                                        <Copy className="w-3.5 h-3.5" />
-                                        <span>نسخ الرابط</span>
-                                      </>
-                                    )}
-                                  </button>
-
-                                  {servantRecord?.phone && (
-                                    <button
-                                      type="button"
-                                      onClick={() => handleSendAssignmentLinkWhatsApp(assignment, servantRecord)}
-                                      className="px-3 py-1.5 rounded-xl bg-teal-600 hover:bg-teal-500 text-white flex items-center gap-1.5 transition cursor-pointer"
-                                    >
-                                      <MessageCircle className="w-3.5 h-3.5" />
-                                      <span>إرسال للخادم واتساب</span>
-                                    </button>
-                                  )}
-
-                                  <a
-                                    href={previewSpecialUrl}
-                                    target="_blank"
-                                    rel="noopener noreferrer"
-                                    className="px-3 py-1.5 rounded-xl bg-white/10 hover:bg-white/20 border border-white/15 text-white flex items-center gap-1.5 transition"
-                                  >
-                                    <ExternalLink className="w-3.5 h-3.5" />
-                                    <span>معاينة</span>
-                                  </a>
-
-                                  <button
-                                    type="button"
-                                    onClick={() => handleRegenerateAssignmentLink(assignment.id)}
-                                    className="px-2.5 py-1.5 rounded-xl bg-amber-500/20 hover:bg-amber-500/30 border border-amber-400/40 text-amber-200 flex items-center gap-1 transition cursor-pointer"
-                                    title="توليد رابط جديد وإلغاء الرابط السابق فوراً"
-                                  >
-                                    <RefreshCw className="w-3.5 h-3.5" />
-                                    <span>تغيير الرابط</span>
-                                  </button>
-                                </div>
-                              </>
+                          {/* Row 3: Remaining Duration */}
+                          <div className="flex items-center text-[11px] tabular-nums">
+                            {isExpired ? (
+                              <span className="font-bold text-red-700 flex items-center gap-1">
+                                <Clock className="w-3 h-3 shrink-0" />
+                                <span>انتهت الفترة</span>
+                              </span>
                             ) : (
-                              <div className="flex items-center justify-between gap-2 flex-wrap">
-                                <span className="text-[11px] text-slate-300">
-                                  هذا التكليف أنشئ قبل تفعيل الروابط المباشرة.
-                                </span>
-                                <button
-                                  type="button"
-                                  onClick={() => handleRegenerateAssignmentLink(assignment.id)}
-                                  className="px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer"
-                                >
-                                  <Link2 className="w-3.5 h-3.5" />
-                                  <span>توليد رابط خاص للخادم</span>
-                                </button>
-                              </div>
+                              <span className={`font-bold flex items-center gap-1 ${isActive ? 'text-emerald-800' : 'text-blue-700'}`}>
+                                <Clock className="w-3 h-3 shrink-0" />
+                                <span>متبقي {diffDays} يوم</span>
+                              </span>
                             )}
                           </div>
-                        )}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </aside>
 
-                        {/* Assigned Youths in this batch */}
-                        <div className="mt-3.5 space-y-2.5">
-                          <span className="text-xs font-bold text-slate-700 block">
-                            المخدومون المخصصون لهذا الخادم في هذه الفترة ({assignedYouths.length} شباب):
-                          </span>
-
-                          <div className="divide-y divide-slate-100 bg-slate-50 rounded-2xl p-2 border border-slate-200/60 space-y-1">
-                            {assignedYouths.map((youth) => {
-                              const isCompleted = completedSet.has(youth.id) || completedSet.has(getBaseMemberId(youth.id));
-
-                              return (
-                                <div 
-                                  key={youth.id} 
-                                  className={`py-2.5 px-3 rounded-xl flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs transition ${
-                                    isCompleted ? 'bg-emerald-50/70 border border-emerald-200' : 'bg-white hover:bg-slate-50'
-                                  }`}
-                                >
-                                  {/* Youth Info & Photo */}
-                                  <div className="flex items-center gap-2.5">
-                                    <div className="w-9 h-10 rounded-xl overflow-hidden bg-slate-200 shrink-0 flex items-center justify-center border border-slate-200">
-                                      {youth.photoUrl && youth.photoUrl.trim() !== '' ? (
-                                        <img src={youth.photoUrl} alt="" className="w-full h-full object-cover" />
-                                      ) : (
-                                        <span className="text-[10px] font-bold text-slate-400">{(youth.fullName || '?').charAt(0)}</span>
-                                      )}
-                                    </div>
-                                    <div>
-                                      <div className="flex items-center gap-1.5">
-                                        {isCompleted ? (
-                                          <del 
-                                            className="font-black text-slate-400 select-none"
-                                            style={{ 
-                                              textDecoration: 'line-through', 
-                                              textDecorationColor: '#059669', 
-                                              textDecorationThickness: '3px',
-                                              color: '#94a3b8'
-                                            }}
-                                          >
-                                            {youth.fullName}
-                                          </del>
-                                        ) : (
-                                          <span className="font-black text-slate-900">
-                                            {youth.fullName}
-                                          </span>
-                                        )}
-                                        <span className="text-[10px] px-1.5 py-0.2 rounded-md bg-slate-100 text-slate-600 font-mono">
-                                          {youth.uniqueCode}
-                                        </span>
-                                        {isCompleted && (
-                                          <span className="text-[10px] bg-emerald-100 text-emerald-800 font-black px-2 py-0.5 rounded-full border border-emerald-300 shadow-2xs">
-                                            تم الافتقاد ✓
-                                          </span>
-                                        )}
-                                      </div>
-                                      <span className="font-mono text-[10px] text-slate-500 block" dir="ltr">{youth.phone}</span>
-                                      {isCompleted && (() => {
-                                        const compDetail =
-                                          assignment.completedDetails?.[youth.id] ||
-                                          assignment.completedDetails?.[getBaseMemberId(youth.id)];
-                                        return (
-                                          <div className="mt-1 inline-flex items-center gap-1 text-[10px] text-emerald-950 font-bold bg-emerald-100/90 border border-emerald-300 px-2 py-0.5 rounded-lg shadow-2xs">
-                                            <CheckCircle2 className="w-3 h-3 text-emerald-600 shrink-0" />
-                                            <span>تم الافتقاد بواسطة الخادم: <span className="underline decoration-emerald-500 font-black">{compDetail?.visitedBy || assignment.servantName}</span></span>
-                                          </div>
-                                        );
-                                      })()}
-                                    </div>
-                                  </div>
-
-                                  {/* Action Buttons (Check-off box, WhatsApp, Call, Notes) */}
-                                  <div className="flex items-center gap-1.5 flex-wrap self-end sm:self-auto">
-                                    {/* مربع التصحيح: إذا افتقده يعمل صح */}
-                                    <button
-                                      type="button"
-                                      onClick={() => handleToggleSpecialVisit(assignment.id, youth.id)}
-                                      className={`px-2.5 py-1.5 rounded-xl border transition flex items-center gap-1.5 cursor-pointer text-xs font-bold ${
-                                        isCompleted
-                                          ? 'bg-emerald-600 text-white border-emerald-600 shadow-2xs'
-                                          : 'bg-white text-slate-700 border-slate-300 hover:border-emerald-500 hover:text-emerald-700'
-                                      }`}
-                                      title={isCompleted ? 'تم الافتقاد ✓ (اضغط للإلغاء)' : 'اضغط لوضع علامة صح (تم افتقاده)'}
-                                    >
-                                      {isCompleted ? (
-                                        <>
-                                          <CheckSquare className="w-4 h-4 text-white shrink-0" />
-                                          <span>تم الافتقاد ✓</span>
-                                        </>
-                                      ) : (
-                                        <>
-                                          <Square className="w-4 h-4 text-slate-400 shrink-0" />
-                                          <span>مربع التصحيح</span>
-                                        </>
-                                      )}
-                                    </button>
-
-                                    {/* زر الاتصال الهاتفي */}
-                                    <a
-                                      href={getTelLink(youth.phone)}
-                                      className="p-1.5 rounded-xl bg-blue-100 text-blue-700 hover:bg-blue-200 transition flex items-center gap-1 font-bold text-xs"
-                                      title="اتصال هاتفي مباشر"
-                                    >
-                                      <Phone className="w-3.5 h-3.5" />
-                                      <span className="hidden md:inline">اتصال</span>
-                                    </a>
-
-                                    {/* زر الواتساب */}
-                                    <a
-                                      href={getWhatsAppLink(youth.whatsapp, youth.fullName)}
-                                      target="_blank"
-                                      rel="noopener noreferrer"
-                                      className="p-1.5 rounded-xl bg-emerald-600 text-white hover:bg-emerald-700 transition flex items-center gap-1 font-bold text-xs"
-                                      title="محادثة واتساب مباشرة"
-                                    >
-                                      <MessageCircle className="w-3.5 h-3.5" />
-                                      <span className="hidden md:inline">واتساب</span>
-                                    </a>
-
-                                    {/* زر إرسال ملاحظات الحالة الرعوية */}
-                                    <button
-                                      type="button"
-                                      onClick={() => {
-                                        setSelectedMemberForNotes(youth);
-                                        setNewNoteText('');
-                                        setNoteSaveSuccess(false);
-                                      }}
-                                      className="p-1.5 rounded-xl bg-purple-100 text-purple-700 hover:bg-purple-200 transition cursor-pointer flex items-center gap-1 font-bold text-xs"
-                                      title="إرسال ملاحظات رعوية (تصل للمسؤولين الكبار فقط 🔒)"
-                                    >
-                                      <FileText className="w-3.5 h-3.5 text-purple-700" />
-                                      <span className="hidden md:inline">ملاحظات 🔒</span>
-                                      {(notesCountByMemberId.get(youth.id) || 0) > 0 && (
-                                        <span className="bg-purple-600 text-white font-mono text-[10px] px-1.5 py-0.2 rounded-full font-bold">
-                                          {notesCountByMemberId.get(youth.id)}
-                                        </span>
-                                      )}
-                                    </button>
-                                  </div>
-                                </div>
-                              );
-                            })}
-                          </div>
-                        </div>
-                      </div>
-
-                      <div className="mt-3 text-[11px] text-slate-400 text-center flex items-center justify-center gap-1">
-                        <Sparkles className="w-3 h-3 text-emerald-500" />
-                        <span>يتم اختيار مخدومين مختلفين عشوائياً في كل تدوير بدون تكرار نفس الأسماء.</span>
-                      </div>
-                    </div>
-                  );
-                })}
+                {/* LEFT COLUMN (RTL ~65%): Selected Servant Full Detail Panel */}
+                <section
+                  className={`lg:col-span-8 min-w-0 ${
+                    mobileSpecialDetailOpen ? 'block' : 'hidden lg:block'
+                  }`}
+                >
+                  {activeItem && renderDetailPanel(activeItem)}
+                </section>
               </div>
             );
           })()}
@@ -2119,6 +2424,9 @@ export const VisitationView: React.FC<VisitationViewProps> = ({
                             filteredPickerYouths.map((y) => {
                               const checked = manualSelectedIds.includes(y.id);
                               const alreadyVisitedSpecial = specialVisitedLookup.has(y.id);
+                              const regularity =
+                                attendanceRegularityMap.get(y.id) ||
+                                attendanceRegularityMap.get(getBaseMemberId(y.id));
                               return (
                                 <button
                                   key={y.id}
@@ -2141,17 +2449,30 @@ export const VisitationView: React.FC<VisitationViewProps> = ({
                                       <Square className="w-4 h-4 text-slate-400 shrink-0" />
                                     )}
                                     <span className="font-bold truncate">{y.fullName}</span>
-                                    <span className={`font-mono text-[10px] px-1.5 rounded-md ${checked ? 'bg-white/20 text-white' : 'bg-slate-100 text-slate-500'}`}>
+                                    <span className={`font-mono text-[10px] px-1.5 rounded-md shrink-0 ${checked ? 'bg-white/20 text-white' : 'bg-slate-100 text-slate-500'}`}>
                                       {y.uniqueCode}
                                     </span>
                                   </div>
-                                  {alreadyVisitedSpecial && (
-                                    <span className={`text-[10px] px-2 py-0.5 rounded-full font-bold shrink-0 ${
-                                      checked ? 'bg-emerald-400 text-slate-950' : 'bg-emerald-100 text-emerald-800'
-                                    }`}>
-                                      مفتقد مسبقاً
-                                    </span>
-                                  )}
+                                  <div className="flex items-center gap-1.5 shrink-0">
+                                    {regularity && (
+                                      <span
+                                        title={regularity.tooltip}
+                                        className={`inline-flex items-center gap-1 text-[10px] font-bold px-2 py-0.5 rounded-md border whitespace-nowrap ${
+                                          checked ? regularity.selectedBadgeClass : regularity.badgeClass
+                                        }`}
+                                      >
+                                        <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${regularity.dotClass}`} />
+                                        <span>{regularity.label}</span>
+                                      </span>
+                                    )}
+                                    {alreadyVisitedSpecial && (
+                                      <span className={`text-[10px] px-2 py-0.5 rounded-full font-bold shrink-0 ${
+                                        checked ? 'bg-emerald-400 text-slate-950' : 'bg-emerald-100 text-emerald-800'
+                                      }`}>
+                                        مفتقد مسبقاً
+                                      </span>
+                                    )}
+                                  </div>
                                 </button>
                               );
                             })
@@ -2284,6 +2605,9 @@ export const VisitationView: React.FC<VisitationViewProps> = ({
                 <div className="max-h-56 overflow-y-auto space-y-1.5 bg-slate-50 p-2.5 rounded-2xl border border-slate-200">
                   {filteredEditYouths.map((y) => {
                     const checked = editAssignmentMemberIds.includes(y.id);
+                    const regularity =
+                      attendanceRegularityMap.get(y.id) ||
+                      attendanceRegularityMap.get(getBaseMemberId(y.id));
                     return (
                       <button
                         key={y.id}
@@ -2307,9 +2631,22 @@ export const VisitationView: React.FC<VisitationViewProps> = ({
                           )}
                           <span className="font-bold truncate">{y.fullName}</span>
                         </div>
-                        <span className={`font-mono text-[10px] px-1.5 rounded-md ${checked ? 'bg-white/20 text-white' : 'bg-slate-100 text-slate-500'}`}>
-                          {y.uniqueCode}
-                        </span>
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          {regularity && (
+                            <span
+                              title={regularity.tooltip}
+                              className={`inline-flex items-center gap-1 text-[10px] font-bold px-2 py-0.5 rounded-md border whitespace-nowrap ${
+                                checked ? regularity.selectedBadgeClass : regularity.badgeClass
+                              }`}
+                            >
+                              <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${regularity.dotClass}`} />
+                              <span>{regularity.label}</span>
+                            </span>
+                          )}
+                          <span className={`font-mono text-[10px] px-1.5 rounded-md ${checked ? 'bg-white/20 text-white' : 'bg-slate-100 text-slate-500'}`}>
+                            {y.uniqueCode}
+                          </span>
+                        </div>
                       </button>
                     );
                   })}

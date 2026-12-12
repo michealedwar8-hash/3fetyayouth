@@ -268,6 +268,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   }, [refreshData]);
 
   const handleSelectView = (view: AdminViewType) => {
+    if (view === 'firebase_rules' && currentRole !== 'community_manager') {
+      return;
+    }
     if (view === 'events') {
       const liveRolePerms = isPermanentOwnerSession
         ? ROLE_PERMISSIONS.community_owner
@@ -388,6 +391,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
   // Immediately redirect away from any view whose permission was revoked in real time
   useEffect(() => {
+    if (activeView === 'firebase_rules' && currentRole !== 'community_manager') {
+      setActiveView(isOwner ? 'makhdomeen' : (canManageVisitation ? 'visitation' : 'birthdays'));
+      return;
+    }
     if (isOwner) return;
     if (currentRole === 'member') {
       onViewPublicPortal();
@@ -901,23 +908,25 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 </button>
               )}
 
-              {/* 8. إعداد وقواعد السحابة */}
-              <div className="pt-2 mt-2 border-t border-slate-800">
-                <button
-                  onClick={() => handleSelectView('firebase_rules')}
-                  className={`w-full flex items-center justify-between px-3.5 py-2.5 rounded-2xl text-xs font-bold transition ${
-                    activeView === 'firebase_rules'
-                      ? 'bg-emerald-600 text-white shadow-md shadow-emerald-600/25'
-                      : 'text-slate-300 hover:bg-slate-800/80 hover:text-white'
-                  }`}
-                >
-                  <div className="flex items-center gap-3">
-                    <Database className="w-4 h-4 text-emerald-400" />
-                    <span>إعداد سحابة Cloudflare D1 و SQL</span>
-                  </div>
-                  <ChevronLeft className="w-3.5 h-3.5 opacity-60" />
-                </button>
-              </div>
+              {/* 8. إعداد وقواعد السحابة (حصرياً لمدير المجتمع فقط) */}
+              {currentRole === 'community_manager' && (
+                <div className="pt-2 mt-2 border-t border-slate-800">
+                  <button
+                    onClick={() => handleSelectView('firebase_rules')}
+                    className={`w-full flex items-center justify-between px-3.5 py-2.5 rounded-2xl text-xs font-bold transition ${
+                      activeView === 'firebase_rules'
+                        ? 'bg-emerald-600 text-white shadow-md shadow-emerald-600/25'
+                        : 'text-slate-300 hover:bg-slate-800/80 hover:text-white'
+                    }`}
+                  >
+                    <div className="flex items-center gap-3">
+                      <Database className="w-4 h-4 text-emerald-400" />
+                      <span>إعداد سحابة Cloudflare D1 و SQL</span>
+                    </div>
+                    <ChevronLeft className="w-3.5 h-3.5 opacity-60" />
+                  </button>
+                </div>
+              )}
             </>
           )}
         </nav>
@@ -1319,6 +1328,18 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   </div>
                 </button>
               )}
+
+              {currentRole === 'community_manager' && (
+                <button
+                  onClick={() => handleSelectView('firebase_rules')}
+                  className={`w-full flex items-center justify-between p-3 rounded-xl text-xs font-bold ${activeView === 'firebase_rules' ? 'bg-emerald-600' : 'bg-slate-800'}`}
+                >
+                  <div className="flex items-center gap-2">
+                    <Database className="w-4 h-4 text-emerald-400" />
+                    <span>إعداد سحابة Cloudflare D1 و SQL</span>
+                  </div>
+                </button>
+              )}
             </>
           )}
 
@@ -1339,7 +1360,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         ref={mainContentRef}
         className="flex-1 min-w-0 p-4 sm:p-6 md:p-8 md:h-screen md:overflow-y-auto print:h-auto print:overflow-visible"
       >
-        <div className="max-w-7xl mx-auto space-y-4">
+        <div className={activeView === 'visitation' ? 'w-full space-y-4' : 'max-w-7xl mx-auto space-y-4'}>
           
           {/* Cloud Realtime Sync Status Banner (Visible ONLY to senior leaders: Community Owner & Community Manager) */}
           {isSeniorLeader && (
@@ -1521,7 +1542,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               />
             )}
 
-            {activeView === 'firebase_rules' && isOwner && (
+            {activeView === 'firebase_rules' && currentRole === 'community_manager' && (
               <FirebaseSetupView />
             )}
           </Suspense>

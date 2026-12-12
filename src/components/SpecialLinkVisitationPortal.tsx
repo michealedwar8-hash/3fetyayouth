@@ -1,8 +1,9 @@
 import React, { useState, useEffect, useCallback, useRef } from 'react';
-import { SpecialAssignment, UserRole, VisitationNote } from '../types';
+import { MeetingHolidayEntry, SpecialAssignment, UserRole, VisitationNote } from '../types';
 import {
   storageService,
-  resolveSafePhotoUrl
+  resolveSafePhotoUrl,
+  getCairoNowParts
 } from '../services/storageService';
 import {
   CLOUDFLARE_WORKER_URL,
@@ -11,6 +12,7 @@ import {
   isCloudflareRealtimeConnected,
   broadcastCloudflareRealtime
 } from '../cloudflareDb';
+import { buildRegularityFromLastDate } from '../utils/attendanceRegularity';
 import { WhatsAppSelectorModal } from './WhatsAppSelectorModal';
 import {
   HeartHandshake,
@@ -40,6 +42,7 @@ interface SpecialLinkMember {
   whatsapp?: string;
   address?: string;
   photoUrl?: string;
+  lastAttendedDate?: string | null;
 }
 
 interface SpecialLinkServantInfo {
@@ -61,6 +64,8 @@ interface SpecialLinkResponse {
   members?: SpecialLinkMember[];
   notesCountsByMember?: Record<string, number>;
   notesByMemberForLeader?: Record<string, VisitationNote[]>;
+  meetingHolidays?: Record<string, MeetingHolidayEntry>;
+  attendanceBenchmarkDate?: string;
 }
 
 interface SpecialLinkVisitationPortalProps {
@@ -76,6 +81,11 @@ export const SpecialLinkVisitationPortal: React.FC<SpecialLinkVisitationPortalPr
   const [members, setMembers] = useState<SpecialLinkMember[]>([]);
   const [notesCountsByMember, setNotesCountsByMember] = useState<Record<string, number>>({});
   const [notesByMemberForLeader, setNotesByMemberForLeader] = useState<Record<string, VisitationNote[]>>({});
+  const [meetingHolidays, setMeetingHolidays] = useState<Record<string, MeetingHolidayEntry>>({});
+  const [attendanceBenchmarkDate, setAttendanceBenchmarkDate] = useState<string>(() => {
+    const c = getCairoNowParts();
+    return `${c.year}-${String(c.month).padStart(2, '0')}-${String(c.day).padStart(2, '0')}`;
+  });
 
   const [togglingMemberId, setTogglingMemberId] = useState<string | null>(null);
   const [whatsAppModalData, setWhatsAppModalData] = useState<{ phone: string; name: string } | null>(null);
@@ -140,6 +150,12 @@ export const SpecialLinkVisitationPortal: React.FC<SpecialLinkVisitationPortalPr
     setMembers(Array.isArray(data.members) ? data.members : []);
     setNotesCountsByMember(data.notesCountsByMember || {});
     setNotesByMemberForLeader(data.notesByMemberForLeader || {});
+    if (data.meetingHolidays && typeof data.meetingHolidays === 'object') {
+      setMeetingHolidays(data.meetingHolidays);
+    }
+    if (data.attendanceBenchmarkDate && /^\d{4}-\d{2}-\d{2}$/.test(data.attendanceBenchmarkDate)) {
+      setAttendanceBenchmarkDate(data.attendanceBenchmarkDate);
+    }
     hasLoadedSuccessRef.current = true;
   }, [mergePendingTogglesOntoAssignment]);
 
@@ -716,7 +732,26 @@ export const SpecialLinkVisitationPortal: React.FC<SpecialLinkVisitationPortalPr
                           </h2>
                         )}
 
-                        <p className="text-xs font-mono text-slate-600 mt-0.5" dir="ltr">
+                        {(() => {
+                          const reg = buildRegularityFromLastDate(
+                            youth.lastAttendedDate,
+                            attendanceBenchmarkDate,
+                            meetingHolidays
+                          );
+                          return (
+                            <div className="mt-1">
+                              <span
+                                title={reg.tooltip}
+                                className={`inline-flex items-center gap-1 text-[10px] font-bold px-2 py-0.5 rounded-md border whitespace-nowrap ${reg.badgeClass}`}
+                              >
+                                <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${reg.dotClass}`} />
+                                <span>{reg.label}</span>
+                              </span>
+                            </div>
+                          );
+                        })()}
+
+                        <p className="text-xs font-mono text-slate-600 mt-1" dir="ltr">
                           {youth.phone}
                         </p>
 

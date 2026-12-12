@@ -7478,17 +7478,129 @@ async function handleApiRequest(request, env, url, ctx = /** @type {any} */ (nul
       return assignedSet.has(m.id) || assignedSet.has(b) || assignedSet.has(bare) || (orig && assignedSet.has(orig));
     });
 
+    // Compute live latest attendance date per assigned member (holiday-aware & zero-failure)
+    const meetingHolidays =
+      st.sys?.meetingHolidays && typeof st.sys.meetingHolidays === "object" && !Array.isArray(st.sys.meetingHolidays)
+        ? st.sys.meetingHolidays
+        : {};
+    const latestAttByKey = new Map();
+    const recordAttDate = (k, d) => {
+      if (!k || !d) return;
+      const prev = latestAttByKey.get(k);
+      if (!prev || d > prev) latestAttByKey.set(k, d);
+    };
+    const normalizeWorkerDateKey = (input) => {
+      if (!input) return "";
+      if (typeof input === "number") {
+        const dt = new Date(input);
+        return isNaN(dt.getTime()) ? "" : dt.toISOString().split("T")[0];
+      }
+      const s = String(input).trim();
+      if (/^\d{4}-\d{2}-\d{2}/.test(s)) return s.slice(0, 10);
+      const parsed = new Date(s);
+      return isNaN(parsed.getTime()) ? "" : parsed.toISOString().split("T")[0];
+    };
+    const normalizeWorkerArName = (name) =>
+      String(name || "")
+        .trim()
+        .replace(/[أإآٱ]/g, "ا")
+        .replace(/ة/g, "ه")
+        .replace(/ى/g, "ي")
+        .replace(/[\u064B-\u065F\u0670]/g, "")
+        .replace(/\s+/g, " ")
+        .toLowerCase();
+
+    let cairoTodayStr = new Date().toISOString().split("T")[0];
+    try {
+      const fmt = new Intl.DateTimeFormat("en-CA", {
+        timeZone: "Africa/Cairo",
+        year: "numeric",
+        month: "2-digit",
+        day: "2-digit"
+      });
+      const formatted = fmt.format(new Date());
+      if (/^\d{4}-\d{2}-\d{2}$/.test(formatted)) cairoTodayStr = formatted;
+    } catch {}
+
+    let hasAnyAttendanceToday = false;
+    try {
+      const attRaw = await getRawSliceFromD1(env, "attendance_records", "[]");
+      const attArr = JSON.parse(attRaw || "[]");
+      const delAttIds = new Set(Array.isArray(st.sys?.deletedAttendanceIds) ? st.sys.deletedAttendanceIds.map(String) : []);
+      const revAttKeys = new Set(Array.isArray(st.sys?.revokedAttendanceKeys) ? st.sys.revokedAttendanceKeys.map(String) : []);
+      if (Array.isArray(attArr)) {
+        for (let i = 0; i < attArr.length; i++) {
+          const r = attArr[i];
+          if (!r || !r.id || String(r.id).startsWith("att_seed_")) continue;
+          if (delAttIds.has(String(r.id))) continue;
+          const dKey = normalizeWorkerDateKey(r.date || r.timestamp || r.scannedAt);
+          if (!dKey) continue;
+          const rawRegId = String(r.registrantId || "").trim();
+          const baseReg = rawRegId ? getBaseMemberId(rawRegId) : "";
+          const bareReg = baseReg.replace(/^reg_member_/, "");
+          if (
+            revAttKeys.has(`${rawRegId}__${dKey}`) ||
+            (bareReg && (revAttKeys.has(`${bareReg}__${dKey}`) || revAttKeys.has(`reg_member_${bareReg}__${dKey}`)))
+          ) {
+            continue;
+          }
+          if (dKey === cairoTodayStr) hasAnyAttendanceToday = true;
+          if (rawRegId) recordAttDate(`id:${rawRegId}`, dKey);
+          if (baseReg) recordAttDate(`base:${baseReg}`, dKey);
+          if (bareReg) recordAttDate(`bare:${bareReg}`, dKey);
+          const rawCode = String(r.uniqueCode || "").trim().toUpperCase();
+          if (rawCode) recordAttDate(`code:${rawCode}`, dKey);
+          const rawName = String(r.registrantName || "").trim();
+          if (rawName && rawName !== "مخدوم حاضر") {
+            const normN = normalizeWorkerArName(rawName);
+            if (normN) recordAttDate(`name:${normN}`, dKey);
+          }
+        }
+      }
+    } catch {}
+
+    let attendanceBenchmarkDate = cairoTodayStr;
+    try {
+      const [cy, cm, cd] = cairoTodayStr.split("-").map(Number);
+      const cairoDt = new Date(Date.UTC(cy, cm - 1, cd, 12, 0, 0));
+      const isFriday = cairoDt.getUTCDay() === 5;
+      const attSess = st.sys?.attendanceSession;
+      const sessActive = Boolean(attSess && attSess.isActive !== false && Number(attSess.endTime || 0) > Date.now());
+      if (isFriday && !sessActive && !meetingHolidays[cairoTodayStr] && !hasAnyAttendanceToday) {
+        cairoDt.setUTCDate(cairoDt.getUTCDate() - 1);
+        attendanceBenchmarkDate = cairoDt.toISOString().split("T")[0];
+      }
+    } catch {}
+
     const assignedMembers = await Promise.all(
-      assignedRaw.map(async (m) => ({
-        id: m.id,
-        uniqueCode: m.uniqueCode || "",
-        fullName: m.fullName || "",
-        gender: m.gender || "male",
-        phone: m.phone || "",
-        whatsapp: m.whatsapp || m.phone || "",
-        address: m.address || "",
-        photoUrl: await resolveWorkerMemberPhoto(m)
-      }))
+      assignedRaw.map(async (m) => {
+        const mb = getBaseMemberId(m.id || "");
+        const mBare = mb.replace(/^reg_member_/, "");
+        const mOrig = m.originalId ? getBaseMemberId(String(m.originalId)) : "";
+        const mCode = String(m.uniqueCode || "").trim().toUpperCase();
+        const mNormName = m.fullName ? normalizeWorkerArName(m.fullName) : "";
+        let lastAttendedDate = "";
+        const consider = (d) => {
+          if (d && (!lastAttendedDate || d > lastAttendedDate)) lastAttendedDate = d;
+        };
+        consider(latestAttByKey.get(`id:${m.id}`));
+        if (mb) consider(latestAttByKey.get(`base:${mb}`));
+        if (mBare) consider(latestAttByKey.get(`bare:${mBare}`));
+        if (mOrig) consider(latestAttByKey.get(`base:${mOrig}`));
+        if (mCode) consider(latestAttByKey.get(`code:${mCode}`));
+        if (mNormName) consider(latestAttByKey.get(`name:${mNormName}`));
+        return {
+          id: m.id,
+          uniqueCode: m.uniqueCode || "",
+          fullName: m.fullName || "",
+          gender: m.gender || "male",
+          phone: m.phone || "",
+          whatsapp: m.whatsapp || m.phone || "",
+          address: m.address || "",
+          photoUrl: await resolveWorkerMemberPhoto(m),
+          lastAttendedDate: lastAttendedDate || null
+        };
+      })
     );
 
     const isResponsibleLeader =
@@ -7542,7 +7654,9 @@ async function handleApiRequest(request, env, url, ctx = /** @type {any} */ (nul
       },
       members: assignedMembers,
       notesCountsByMember,
-      notesByMemberForLeader
+      notesByMemberForLeader,
+      meetingHolidays,
+      attendanceBenchmarkDate
     };
   }
 
@@ -7563,6 +7677,8 @@ async function handleApiRequest(request, env, url, ctx = /** @type {any} */ (nul
         members: resolved.members,
         notesCountsByMember: resolved.notesCountsByMember,
         notesByMemberForLeader: resolved.notesByMemberForLeader,
+        meetingHolidays: resolved.meetingHolidays || {},
+        attendanceBenchmarkDate: resolved.attendanceBenchmarkDate || "",
         version: currentVersion
       }),
       { headers: { ...cors, "Cache-Control": "no-store" } }

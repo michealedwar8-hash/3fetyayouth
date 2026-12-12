@@ -1,5 +1,5 @@
 import React, { useState, useMemo } from 'react';
-import { Registrant, SpecialAssignment, UserRole, VisitationNote } from '../../types';
+import { AttendanceRecord, MeetingHolidayEntry, Registrant, SpecialAssignment, UserRole, VisitationNote } from '../../types';
 import {
   storageService,
   formatServantDisplayName,
@@ -8,6 +8,7 @@ import {
   isThreePartNameMatch
 } from '../../services/storageService';
 import { getBaseMemberId } from '../../cloudflareDb';
+import { computeMemberAttendanceRegularityMap } from '../../utils/attendanceRegularity';
 import { WhatsAppSelectorModal } from '../WhatsAppSelectorModal';
 import { 
   HeartHandshake, 
@@ -84,8 +85,29 @@ export const ServantVisitationView: React.FC<ServantVisitationViewProps> = ({
     return storageService.getActiveVisitationMode();
   });
 
-  // Real-time synchronization for community visitation mode & special assignments (lightweight ~2KB pull + guarded WS subscription)
+  const [attendanceRecords, setAttendanceRecords] = useState<AttendanceRecord[]>(() => storageService.getAttendanceRecords());
+  const [meetingHolidays, setMeetingHolidays] = useState<Record<string, MeetingHolidayEntry>>(() => storageService.getMeetingHolidays());
+  const [isAttendanceSessionActive, setIsAttendanceSessionActive] = useState<boolean>(() => Boolean(storageService.getAttendanceSession()?.isActive));
+
+  const computeAttendanceSig = (records: AttendanceRecord[]) => {
+    if (!records || records.length === 0) return '0';
+    let hash = records.length;
+    for (let i = 0; i < records.length; i++) {
+      const r = records[i];
+      const s = `${r?.registrantId || ''}|${r?.date || ''}`;
+      for (let j = 0; j < s.length; j++) {
+        hash = ((hash << 5) - hash + s.charCodeAt(j)) | 0;
+      }
+    }
+    return `${records.length}:${hash}`;
+  };
+
+  // Real-time synchronization for community visitation mode, special assignments, and live attendance regularity
   const lastServantSyncSigRef = React.useRef<string>('');
+  const lastServantAttSigRef = React.useRef<string>(computeAttendanceSig(attendanceRecords));
+  const lastServantHolSigRef = React.useRef<string>(JSON.stringify(meetingHolidays));
+  const lastServantSessRef = React.useRef<boolean>(isAttendanceSessionActive);
+
   React.useEffect(() => {
     const applyIfChanged = () => {
       const nextMode = storageService.getActiveVisitationMode();
@@ -94,6 +116,26 @@ export const ServantVisitationView: React.FC<ServantVisitationViewProps> = ({
         lastServantSyncSigRef.current = nextSig;
         setVisitationMode(nextMode);
         setSyncTick(t => t + 1);
+      }
+
+      const nextAtt = storageService.getAttendanceRecords();
+      const attSig = computeAttendanceSig(nextAtt);
+      if (attSig !== lastServantAttSigRef.current) {
+        lastServantAttSigRef.current = attSig;
+        setAttendanceRecords(nextAtt);
+      }
+
+      const nextHol = storageService.getMeetingHolidays();
+      const holSig = JSON.stringify(nextHol);
+      if (holSig !== lastServantHolSigRef.current) {
+        lastServantHolSigRef.current = holSig;
+        setMeetingHolidays(nextHol);
+      }
+
+      const nextSess = Boolean(storageService.getAttendanceSession()?.isActive);
+      if (nextSess !== lastServantSessRef.current) {
+        lastServantSessRef.current = nextSess;
+        setIsAttendanceSessionActive(nextSess);
       }
     };
 
@@ -106,6 +148,17 @@ export const ServantVisitationView: React.FC<ServantVisitationViewProps> = ({
     });
     return () => unsub();
   }, []);
+
+  const attendanceRegularityMap = useMemo(
+    () =>
+      computeMemberAttendanceRegularityMap(
+        registrants,
+        attendanceRecords,
+        meetingHolidays,
+        isAttendanceSessionActive
+      ),
+    [registrants, attendanceRecords, meetingHolidays, isAttendanceSessionActive]
+  );
 
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedNoteMember, setSelectedNoteMember] = useState<Registrant | null>(null);
@@ -443,6 +496,9 @@ export const ServantVisitationView: React.FC<ServantVisitationViewProps> = ({
                   <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
                     {assignedYouths.map((youth) => {
                       const isCompleted = completedSet.has(youth.id) || completedSet.has(getBaseMemberId(youth.id));
+                      const regularity =
+                        attendanceRegularityMap.get(youth.id) ||
+                        attendanceRegularityMap.get(getBaseMemberId(youth.id));
 
                       return (
                         <div
@@ -462,7 +518,7 @@ export const ServantVisitationView: React.FC<ServantVisitationViewProps> = ({
                               )}
                             </div>
                             <div className="flex-1 min-w-0">
-                              <div className="flex items-center justify-between gap-1">
+                              <div className="flex items-center justify-between gap-1 flex-wrap">
                                 <span className="font-mono text-[10px] text-slate-400 font-bold">
                                   {youth.uniqueCode}
                                 </span>
@@ -475,7 +531,18 @@ export const ServantVisitationView: React.FC<ServantVisitationViewProps> = ({
                               <h4 className="text-sm font-black text-slate-900 truncate mt-0.5">
                                 {youth.fullName}
                               </h4>
-                              <p className="text-xs font-mono text-slate-600 mt-0.5" dir="ltr">
+                              {regularity && (
+                                <div className="mt-1">
+                                  <span
+                                    title={regularity.tooltip}
+                                    className={`inline-flex items-center gap-1 text-[10px] font-bold px-2 py-0.5 rounded-md border whitespace-nowrap ${regularity.badgeClass}`}
+                                  >
+                                    <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${regularity.dotClass}`} />
+                                    <span>{regularity.label}</span>
+                                  </span>
+                                </div>
+                              )}
+                              <p className="text-xs font-mono text-slate-600 mt-1" dir="ltr">
                                 {youth.phone}
                               </p>
                             </div>
@@ -571,6 +638,9 @@ export const ServantVisitationView: React.FC<ServantVisitationViewProps> = ({
           currentDisplayList.map((member) => {
             const isVisited = Boolean(member.isVisitedGeneral);
             const notes = storageService.getVisitationNotes(member.id);
+            const regularity =
+              attendanceRegularityMap.get(member.id) ||
+              attendanceRegularityMap.get(getBaseMemberId(member.id));
 
             return (
               <div 
@@ -616,7 +686,19 @@ export const ServantVisitationView: React.FC<ServantVisitationViewProps> = ({
                         {member.fullName}
                       </h3>
 
-                      <p className="text-xs font-mono text-slate-600 mt-0.5" dir="ltr">
+                      {regularity && (
+                        <div className="mt-1">
+                          <span
+                            title={regularity.tooltip}
+                            className={`inline-flex items-center gap-1 text-[10px] font-bold px-2 py-0.5 rounded-md border whitespace-nowrap ${regularity.badgeClass}`}
+                          >
+                            <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${regularity.dotClass}`} />
+                            <span>{regularity.label}</span>
+                          </span>
+                        </div>
+                      )}
+
+                      <p className="text-xs font-mono text-slate-600 mt-1" dir="ltr">
                         {member.phone}
                       </p>
                     </div>
