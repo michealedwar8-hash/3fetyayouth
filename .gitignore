@@ -8,3 +8,10 @@ coverage/
 !.env.example
 bun.lock
 bun.lockb
+data/db.json
+*.db
+*.sqlite
+*.sqlite3
+*.sqlite-wal
+*.sqlite-shm
+.wrangler/
