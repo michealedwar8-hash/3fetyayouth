@@ -153,8 +153,12 @@ export const EventsDashboard: React.FC<EventsDashboardProps> = ({ currentUser })
 
   useEffect(() => {
     const handler = () => setRefreshTick((t) => t + 1);
+    const unsubStorage = storageService.subscribe(handler);
     window.addEventListener('storage_updated', handler);
-    return () => window.removeEventListener('storage_updated', handler);
+    return () => {
+      unsubStorage();
+      window.removeEventListener('storage_updated', handler);
+    };
   }, []);
 
   // Only show events that the user has access to (All events for Senior Admins, Assigned Events only for Servants)
@@ -390,7 +394,7 @@ export const EventsDashboard: React.FC<EventsDashboardProps> = ({ currentUser })
         name: servant.fullName,
         phone: autoPhone,
         photoUrl: servant.photoUrl,
-        roleTitle: ROLE_LABELS[servant.role] || 'خادم مسؤول',
+        roleTitle: (ROLE_LABELS as Record<string, string>)[servant.role] || 'خادم مسؤول',
         paymentMethods: defaultMethods,
         paymentMethod: 'all',
       },
@@ -412,7 +416,7 @@ export const EventsDashboard: React.FC<EventsDashboardProps> = ({ currentUser })
               name: servant.fullName,
               phone: autoPhone,
               photoUrl: servant.photoUrl,
-              roleTitle: ROLE_LABELS[servant.role] || 'خادم مسؤول',
+              roleTitle: (ROLE_LABELS as Record<string, string>)[servant.role] || 'خادم مسؤول',
             }
           : c
       )

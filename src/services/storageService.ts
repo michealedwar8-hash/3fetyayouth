@@ -81,7 +81,11 @@ import {
   registerMemberAtomicallyOnCloudflare,
   isSameOriginCloudflareWorkerHost,
   isPlaceholderDob,
-  pickStrongestDob
+  pickStrongestDob,
+  fetchSpecialVisitationFromCloudflare,
+  syncKahootBundleToCloudflareD1,
+  flushPendingCloudflareSlices,
+  forceReconnectCloudflareRealtime
 } from '../cloudflareDb';
 export {
   detectAndRepairGender,
@@ -3197,13 +3201,130 @@ async function syncSystemStateToCloudflareOwner(): Promise<void> {
  */
 let lastEventsMutationAt = 0;
 let isFetchingServerDataInFlight = false;
+let inFlightServerFetchPromise: Promise<{ success: boolean; hasLocalChanges: boolean; newCount?: number }> | null = null;
+let d1MutationDebounceTimer: ReturnType<typeof setTimeout> | null = null;
+let cachedSpecialAssignmentsRaw: string | null = null;
+let cachedSpecialAssignmentsRegsRef: Registrant[] | null = null;
+let cachedSpecialAssignmentsRegsLen = -1;
+let cachedSpecialAssignmentsResult: SpecialAssignment[] | null = null;
+
+function scheduleDebouncedServerSync(delayMs = 700): void {
+  if (d1MutationDebounceTimer) clearTimeout(d1MutationDebounceTimer);
+  d1MutationDebounceTimer = setTimeout(() => {
+    d1MutationDebounceTimer = null;
+    if (isPollingFrozen()) return;
+    if (typeof document !== 'undefined' && document.hidden) return;
+    storageService.fetchLatestServerData(false).catch(() => {});
+  }, delayMs);
+}
+
+function sendSpecialVisitationRequest(
+  path: string,
+  options: RequestInit,
+  fallbackSlicePayload?: Record<string, any>
+): void {
+  const cfUrl = getCloudflareApiUrl(path);
+  fetch(cfUrl, { ...options, mode: 'cors' })
+    .then(async (res) => {
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    })
+    .catch(() => {
+      if (fallbackSlicePayload) {
+        pushStateSliceToCloudflareD1('special_assignments', fallbackSlicePayload).catch(() => {});
+      }
+    });
+
+  // Mirror to local Express backend ONLY when running on a non-Worker host where Express is reachable
+  if (!isSameOriginCloudflareWorkerHost() && isExpressBackendAvailable === true) {
+    fetch(path, options).catch(() => {});
+  }
+}
+
+const EVENTS_UPDATED_AT_KEY = 'three_youths_events_updated_at';
+const KAHOOT_UPDATED_AT_KEY = 'three_youths_kahoot_updated_at';
+let lastKahootMutationAt = 0;
+
+function getLocalEventsUpdatedAt(): number {
+  try {
+    return Number(safeStorage.getItem(EVENTS_UPDATED_AT_KEY) || 0) || 0;
+  } catch {
+    return 0;
+  }
+}
+
+function markLocalEventsUpdated(ts = Date.now()): void {
+  const next = Math.max(ts, getLocalEventsUpdatedAt());
+  try {
+    safeStorage.setItem(EVENTS_UPDATED_AT_KEY, String(next));
+  } catch {}
+}
+
+function getLocalKahootUpdatedAt(): number {
+  try {
+    return Number(safeStorage.getItem(KAHOOT_UPDATED_AT_KEY) || 0) || 0;
+  } catch {
+    return 0;
+  }
+}
+
+function markLocalKahootUpdated(ts = Date.now()): void {
+  const next = Math.max(ts, getLocalKahootUpdatedAt());
+  try {
+    safeStorage.setItem(KAHOOT_UPDATED_AT_KEY, String(next));
+  } catch {}
+}
 
 export function markEventsMutated(): void {
-  lastEventsMutationAt = Date.now();
+  const now = Date.now();
+  lastEventsMutationAt = now;
+  markLocalEventsUpdated(now);
 }
 
 export function isEventsMutationLocked(): boolean {
   return Date.now() - lastEventsMutationAt < 12000;
+}
+
+export function markKahootMutated(): void {
+  const now = Date.now();
+  lastKahootMutationAt = now;
+  markLocalKahootUpdated(now);
+}
+
+export function isKahootMutationLocked(): boolean {
+  return Date.now() - lastKahootMutationAt < 8000;
+}
+
+function sendKahootWorkerRequest(path: string, options: RequestInit): Promise<Response | null> {
+  const cfUrl = getCloudflareApiUrl(path);
+  const bodyStr = typeof options.body === 'string' ? options.body : '';
+  const cfPromise = fetch(cfUrl, {
+    ...options,
+    mode: 'cors',
+    keepalive: bodyStr.length > 0 && bodyStr.length < 60000
+  }).catch(() => null);
+
+  if (!isSameOriginCloudflareWorkerHost() && isExpressBackendAvailable === true) {
+    fetch(path, options).catch(() => {});
+  }
+  return cfPromise;
+}
+
+function syncKahootBundleToCloudflareNow(): void {
+  try {
+    const nowTs = Date.now();
+    markKahootMutated();
+    const rawDel = safeStorage.getItem(DELETED_KAHOOT_QUIZZES_STORAGE_KEY);
+    const delIds: string[] = rawDel ? JSON.parse(rawDel) : [];
+    const payload = {
+      kahootQuizzes: storageService.getKahootQuizzes(),
+      deletedKahootQuizIds: Array.isArray(delIds) ? delIds : [],
+      kahootSessions: storageService.getKahootSessions(),
+      kahootSoloScores: storageService.getKahootSoloScores(),
+      kahootQuestionBank: storageService.getKahootQuestionBank(),
+      updatedAt: nowTs
+    };
+    syncKahootBundleToCloudflareD1(payload).catch(() => {});
+  } catch {}
 }
 
 function mergeRecordsByTimestamp<T extends { id: string; updatedAt?: string; createdAt?: string }>(
@@ -3512,9 +3633,10 @@ function applyRemoteOwnerSystemState(rawOwner: any): boolean {
     if (perms.__systemVisitationMode === 'general' || perms.__systemVisitationMode === 'special') {
       const incomingModeTs = Number(perms.__systemVisitationModeUpdatedAt || 0);
       const localModeTs = getLocalVisitationModeUpdatedAt();
+      // reg_owner_main in CLEAN_MASTER_DB_V1 may contain an older snapshot — ONLY apply if strictly newer!
       const canApplyMode = incomingModeTs > 0
-        ? incomingModeTs >= localModeTs
-        : (!isVisitationModeLocked() && localModeTs === 0);
+        ? incomingModeTs > localModeTs
+        : (!isVisitationModeLocked() && localModeTs === 0 && !safeStorage.getItem(ACTIVE_VISITATION_MODE_STORAGE_KEY));
       if (canApplyMode) {
         const currentMode = safeStorage.getItem(ACTIVE_VISITATION_MODE_STORAGE_KEY) === 'special' ? 'special' : 'general';
         if (incomingModeTs > localModeTs) {
@@ -3522,7 +3644,7 @@ function applyRemoteOwnerSystemState(rawOwner: any): boolean {
         }
         if (currentMode !== perms.__systemVisitationMode) {
           safeStorage.setItem(ACTIVE_VISITATION_MODE_STORAGE_KEY, perms.__systemVisitationMode);
-          if (perms.__systemVisitationMode === 'general') {
+          if (perms.__systemVisitationMode === 'general' && incomingModeTs > getLocalAssignmentsUpdatedAt()) {
             safeStorage.setItem(ASSIGNMENTS_STORAGE_KEY, JSON.stringify([]));
           }
           changed = true;
@@ -3531,28 +3653,38 @@ function applyRemoteOwnerSystemState(rawOwner: any): boolean {
     }
 
     if (!isAssignmentsLocked()) {
-      const effectiveMode = safeStorage.getItem(ACTIVE_VISITATION_MODE_STORAGE_KEY) === 'special' ? 'special' : 'general';
-      if (effectiveMode === 'general') {
-        const rawLocal = safeStorage.getItem(ASSIGNMENTS_STORAGE_KEY);
-        if (rawLocal && rawLocal !== '[]') {
-          safeStorage.setItem(ASSIGNMENTS_STORAGE_KEY, JSON.stringify([]));
-          changed = true;
-        }
-      } else if (Array.isArray(perms.__systemAssignments)) {
-        const rawLocal = safeStorage.getItem(ASSIGNMENTS_STORAGE_KEY) || '[]';
-        const nextStr = JSON.stringify(perms.__systemAssignments);
-        if (rawLocal !== nextStr) {
-          safeStorage.setItem(ASSIGNMENTS_STORAGE_KEY, nextStr);
-          changed = true;
+      const incomingAsgnTs = Number(perms.__systemAssignmentsUpdatedAt || 0);
+      const localAsgnTs = getLocalAssignmentsUpdatedAt();
+      const rawLocal = safeStorage.getItem(ASSIGNMENTS_STORAGE_KEY) || '[]';
+      let localAsgnArr: any[] = [];
+      try { localAsgnArr = JSON.parse(rawLocal) || []; } catch { localAsgnArr = []; }
+
+      // CRITICAL: reg_owner_main inside CLEAN_MASTER_DB_V1 is often a stale snapshot (frequently `[]`).
+      // NEVER wipe or overwrite newer local assignments with stale/unversioned owner snapshot data!
+      if (Array.isArray(perms.__systemAssignments) && incomingAsgnTs > localAsgnTs) {
+        const delSet = new Set<string>(getLocalDeletedAssignmentIds());
+        const cleanRemote = perms.__systemAssignments.filter((a: any) => a && a.id && !delSet.has(String(a.id)));
+        const effectiveMode = safeStorage.getItem(ACTIVE_VISITATION_MODE_STORAGE_KEY) === 'special' ? 'special' : 'general';
+        if (!(cleanRemote.length === 0 && localAsgnArr.length > 0 && effectiveMode === 'special')) {
+          const nextStr = JSON.stringify(cleanRemote);
+          markLocalAssignmentsUpdated(incomingAsgnTs);
+          if (rawLocal !== nextStr) {
+            safeStorage.setItem(ASSIGNMENTS_STORAGE_KEY, nextStr);
+            changed = true;
+          }
         }
       }
 
       if (perms.__systemSpecialVisited && typeof perms.__systemSpecialVisited === 'object') {
         const rawSpec = safeStorage.getItem(SPECIAL_VISITED_STORAGE_KEY) || '{}';
-        const nextSpecStr = JSON.stringify(perms.__systemSpecialVisited);
-        if (rawSpec !== nextSpecStr) {
-          safeStorage.setItem(SPECIAL_VISITED_STORAGE_KEY, nextSpecStr);
-          changed = true;
+        const hasRemoteSpec = Object.keys(perms.__systemSpecialVisited).length > 0;
+        const canApplySpec = incomingAsgnTs > localAsgnTs || (rawSpec === '{}' && hasRemoteSpec);
+        if (canApplySpec) {
+          const nextSpecStr = JSON.stringify(perms.__systemSpecialVisited);
+          if (rawSpec !== nextSpecStr) {
+            safeStorage.setItem(SPECIAL_VISITED_STORAGE_KEY, nextSpecStr);
+            changed = true;
+          }
         }
       }
     }
@@ -3560,9 +3692,19 @@ function applyRemoteOwnerSystemState(rawOwner: any): boolean {
     if (Date.now() - lastNotesMutationAt >= 4000 && Array.isArray(perms.__systemVisitationNotes)) {
       const rawDel = safeStorage.getItem(DELETED_VISITATION_NOTES_STORAGE_KEY);
       const delSet = new Set<string>(rawDel ? JSON.parse(rawDel) : []);
-      const cleanRemoteNotes = perms.__systemVisitationNotes.filter((n: any) => n && n.id && !delSet.has(n.id));
+      const localNotes: any[] = JSON.parse(safeStorage.getItem(VISITATION_NOTES_STORAGE_KEY) || '[]');
+      const noteMap = new Map<string, any>();
+      (Array.isArray(localNotes) ? localNotes : []).forEach((n: any) => {
+        if (n && n.id && !delSet.has(n.id)) noteMap.set(n.id, n);
+      });
+      perms.__systemVisitationNotes.forEach((n: any) => {
+        if (n && n.id && !delSet.has(n.id) && !noteMap.has(n.id)) {
+          noteMap.set(n.id, n);
+        }
+      });
+      const mergedNotes = Array.from(noteMap.values());
       const rawNotes = safeStorage.getItem(VISITATION_NOTES_STORAGE_KEY) || '[]';
-      const nextNotesStr = JSON.stringify(cleanRemoteNotes);
+      const nextNotesStr = JSON.stringify(mergedNotes);
       if (rawNotes !== nextNotesStr) {
         safeStorage.setItem(VISITATION_NOTES_STORAGE_KEY, nextNotesStr);
         changed = true;
@@ -3649,11 +3791,12 @@ function applyRemoteOwnerSystemState(rawOwner: any): boolean {
       const rawDelEvs = safeStorage.getItem(DELETED_EVENTS_STORAGE_KEY);
       const delEvSet = new Set<string>(rawDelEvs ? JSON.parse(rawDelEvs) : []);
 
-      if (Array.isArray(perms.__systemCommunityEvents)) {
+      if (Array.isArray(perms.__systemCommunityEvents) && perms.__systemCommunityEvents.length > 0) {
         const localEvs: any[] = JSON.parse(safeStorage.getItem(COMMUNITY_EVENTS_STORAGE_KEY) || '[]');
-        const authoritativeEvs = perms.__systemCommunityEvents.filter((e: any) => e && e.id && !delEvSet.has(e.id));
-        if (JSON.stringify(localEvs) !== JSON.stringify(authoritativeEvs)) {
-          safeStorage.setItem(COMMUNITY_EVENTS_STORAGE_KEY, JSON.stringify(authoritativeEvs));
+        // Never blindly wipe local events with stale reg_owner_main snapshot — merge safely by timestamp minus tombstones
+        const { merged, changed: evChanged } = mergeRecordsByTimestamp(localEvs, perms.__systemCommunityEvents, delEvSet);
+        if (evChanged) {
+          safeStorage.setItem(COMMUNITY_EVENTS_STORAGE_KEY, JSON.stringify(merged));
           changed = true;
         }
       }
@@ -3984,56 +4127,104 @@ function startServerSSE(): void {
             const { mode, updatedAt } = parsed.data || {};
             const incTs = Number(updatedAt || 0);
             const locTs = getLocalVisitationModeUpdatedAt();
-            if ((mode === 'general' || mode === 'special') && (incTs === 0 || incTs >= locTs)) {
-              if (incTs > locTs) {
-                markLocalVisitationModeUpdated(incTs);
+            if ((mode === 'general' || mode === 'special') && incTs > 0 && incTs > locTs) {
+              markLocalVisitationModeUpdated(incTs);
+              const curMode = safeStorage.getItem(ACTIVE_VISITATION_MODE_STORAGE_KEY);
+              if (curMode !== mode) {
+                safeStorage.setItem(ACTIVE_VISITATION_MODE_STORAGE_KEY, mode);
+                if (mode === 'general' && incTs >= getLocalAssignmentsUpdatedAt()) {
+                  safeStorage.setItem(ASSIGNMENTS_STORAGE_KEY, JSON.stringify([]));
+                }
+                notifySyncListeners();
               }
-              safeStorage.setItem(ACTIVE_VISITATION_MODE_STORAGE_KEY, mode);
-              if (mode === 'general') {
-                safeStorage.setItem(ASSIGNMENTS_STORAGE_KEY, JSON.stringify([]));
-              }
-              console.info('[SSE Realtime] Instant visitation mode update received:', mode, incTs);
-              notifySyncListeners();
             }
             break;
           }
 
           case 'ASSIGNMENTS_UPDATED': {
-            const { assignments, newAssignment, updatedAssignment, specialVisitedMembers } = parsed.data || {};
+            const { assignments, newAssignment, updatedAssignment, specialVisitedMembers, updatedAt, deletedAssignmentIds } = parsed.data || {};
+            const incTs = Number(updatedAt || 0);
+            const locTs = getLocalAssignmentsUpdatedAt();
+            if (isCloudflareConnected && incTs <= locTs) break;
+            if (incTs > 0 && incTs < locTs) break;
+            if (isAssignmentsLocked() && incTs <= locTs) break;
+
+            let didChange = false;
+            if (Array.isArray(deletedAssignmentIds) && deletedAssignmentIds.length > 0) {
+              const delSet = new Set<string>([...getLocalDeletedAssignmentIds(), ...deletedAssignmentIds.map(String)]);
+              safeStorage.setItem(DELETED_ASSIGNMENTS_STORAGE_KEY, JSON.stringify(Array.from(delSet)));
+            }
+            const delSet = new Set<string>(getLocalDeletedAssignmentIds());
+
             if (specialVisitedMembers && typeof specialVisitedMembers === 'object') {
-              safeStorage.setItem(SPECIAL_VISITED_STORAGE_KEY, JSON.stringify(specialVisitedMembers));
+              const prevSpec = safeStorage.getItem(SPECIAL_VISITED_STORAGE_KEY) || '{}';
+              const nextSpec = JSON.stringify(specialVisitedMembers);
+              if (prevSpec !== nextSpec) {
+                safeStorage.setItem(SPECIAL_VISITED_STORAGE_KEY, nextSpec);
+                didChange = true;
+              }
             }
             if (Array.isArray(assignments)) {
-              safeStorage.setItem(ASSIGNMENTS_STORAGE_KEY, JSON.stringify(assignments));
-              console.info('[SSE Realtime] Instant special assignments list received:', assignments.length);
-              notifySyncListeners();
-            } else if (updatedAssignment && updatedAssignment.id) {
+              const clean = assignments.filter((a: any) => a && a.id && !delSet.has(String(a.id)));
+              const prevRaw = safeStorage.getItem(ASSIGNMENTS_STORAGE_KEY) || '[]';
+              const nextRaw = JSON.stringify(clean);
+              if (prevRaw !== nextRaw) {
+                safeStorage.setItem(ASSIGNMENTS_STORAGE_KEY, nextRaw);
+                didChange = true;
+              }
+            } else if (updatedAssignment && updatedAssignment.id && !delSet.has(String(updatedAssignment.id))) {
               const current = storageService.getSpecialAssignments();
-              const next = current.map(a => a.id === updatedAssignment.id ? { ...a, ...updatedAssignment } : a);
+              const next = current.map((a: any) => a.id === updatedAssignment.id ? { ...a, ...updatedAssignment } : a);
               safeStorage.setItem(ASSIGNMENTS_STORAGE_KEY, JSON.stringify(next));
-              console.info('[SSE Realtime] Instant updated special assignment received:', updatedAssignment.id);
-              notifySyncListeners();
-            } else if (newAssignment && newAssignment.id) {
-              const list = storageService.getSpecialAssignments().filter(a => a.id !== newAssignment.id);
+              didChange = true;
+            } else if (newAssignment && newAssignment.id && !delSet.has(String(newAssignment.id))) {
+              const list = storageService.getSpecialAssignments().filter((a: any) => a.id !== newAssignment.id);
               list.unshift(newAssignment);
               safeStorage.setItem(ASSIGNMENTS_STORAGE_KEY, JSON.stringify(list));
-              console.info('[SSE Realtime] Instant new special assignment received:', newAssignment.id);
-              notifySyncListeners();
-            } else if (specialVisitedMembers) {
+              didChange = true;
+            }
+            if (incTs > locTs) {
+              markLocalAssignmentsUpdated(incTs);
+            }
+            if (didChange) {
               notifySyncListeners();
             }
             break;
           }
 
           case 'SPECIAL_VISITATION_UPDATED': {
-            const { specialVisitedMembers, assignments } = parsed.data || {};
+            const { specialVisitedMembers, assignments, updatedAt } = parsed.data || {};
+            const incTs = Number(updatedAt || 0);
+            const locTs = getLocalAssignmentsUpdatedAt();
+            if (isCloudflareConnected && incTs <= locTs) break;
+            if (incTs > 0 && incTs < locTs) break;
+            if (isAssignmentsLocked() && incTs <= locTs) break;
+
+            let didChange = false;
             if (specialVisitedMembers && typeof specialVisitedMembers === 'object') {
-              safeStorage.setItem(SPECIAL_VISITED_STORAGE_KEY, JSON.stringify(specialVisitedMembers));
+              const prevSpec = safeStorage.getItem(SPECIAL_VISITED_STORAGE_KEY) || '{}';
+              const nextSpec = JSON.stringify(specialVisitedMembers);
+              if (prevSpec !== nextSpec) {
+                safeStorage.setItem(SPECIAL_VISITED_STORAGE_KEY, nextSpec);
+                didChange = true;
+              }
             }
             if (Array.isArray(assignments)) {
-              safeStorage.setItem(ASSIGNMENTS_STORAGE_KEY, JSON.stringify(assignments));
+              const delSet = new Set<string>(getLocalDeletedAssignmentIds());
+              const clean = assignments.filter((a: any) => a && a.id && !delSet.has(String(a.id)));
+              const prevRaw = safeStorage.getItem(ASSIGNMENTS_STORAGE_KEY) || '[]';
+              const nextRaw = JSON.stringify(clean);
+              if (prevRaw !== nextRaw) {
+                safeStorage.setItem(ASSIGNMENTS_STORAGE_KEY, nextRaw);
+                didChange = true;
+              }
             }
-            notifySyncListeners();
+            if (incTs > locTs) {
+              markLocalAssignmentsUpdated(incTs);
+            }
+            if (didChange) {
+              notifySyncListeners();
+            }
             break;
           }
 
@@ -4464,7 +4655,25 @@ function startCloudflareRealtime(): void {
         return;
       }
       if (msg.type === 'd1_mutation' && msg.title && String(msg.title).startsWith('D1_STATE:')) {
-        storageService.fetchLatestServerData(true).catch(() => {});
+        const sliceName = String(msg.title).replace('D1_STATE:', '').trim();
+        if (sliceName === 'special_assignments') {
+          if (!isAssignmentsLocked()) {
+            storageService.fetchLiveSpecialAssignmentsFromCloud(false).catch(() => {});
+          }
+          return;
+        }
+        if (sliceName === 'announcements') {
+          storageService.fetchLiveAnnouncementsFromCloud(false).catch(() => {});
+          return;
+        }
+        if (sliceName === 'attendance_session') {
+          storageService.fetchLatestAttendanceSession().catch(() => {});
+          return;
+        }
+        if (sliceName === 'system_bundle' && Date.now() - localSystemStateUpdatedAt < 8000) {
+          return;
+        }
+        scheduleDebouncedServerSync(700);
         return;
       }
       if (msg.type === 'site_text_overrides_sync' && msg.overrides && typeof msg.overrides === 'object') {
@@ -4500,37 +4709,82 @@ function startCloudflareRealtime(): void {
       }
       if (msg.type === 'visitation_mode_live_sync') {
         const incMode = msg.mode;
-        const incTs = Number(msg.updatedAt || msg.at || Date.now());
+        const incTs = Number(msg.updatedAt || msg.at || 0);
         const locTs = getLocalVisitationModeUpdatedAt();
         if ((incMode === 'general' || incMode === 'special') && incTs >= locTs) {
-          markLocalVisitationModeUpdated(incTs);
-          safeStorage.setItem(ACTIVE_VISITATION_MODE_STORAGE_KEY, incMode);
-          if (incMode === 'general') {
-            safeStorage.setItem(ASSIGNMENTS_STORAGE_KEY, JSON.stringify([]));
+          let didChange = false;
+          if (incTs > locTs) markLocalVisitationModeUpdated(incTs);
+          const prevMode = safeStorage.getItem(ACTIVE_VISITATION_MODE_STORAGE_KEY);
+          if (prevMode !== incMode) {
+            safeStorage.setItem(ACTIVE_VISITATION_MODE_STORAGE_KEY, incMode);
+            didChange = true;
           }
-          notifySyncListeners();
+          if (incMode === 'general' && incTs >= getLocalAssignmentsUpdatedAt()) {
+            const prevAsgn = safeStorage.getItem(ASSIGNMENTS_STORAGE_KEY) || '[]';
+            if (prevAsgn !== '[]') {
+              safeStorage.setItem(ASSIGNMENTS_STORAGE_KEY, JSON.stringify([]));
+              didChange = true;
+            }
+          }
+          if (didChange) notifySyncListeners();
         }
         return;
       }
       if (msg.type === 'assignments_live_sync') {
-        const incTs = Number(msg.updatedAt || msg.at || Date.now());
+        const incTs = Number(msg.updatedAt || msg.at || 0);
         const locTs = getLocalAssignmentsUpdatedAt();
         if (incTs >= locTs) {
-          markLocalAssignmentsUpdated(incTs);
+          let didChange = false;
+          if (Array.isArray(msg.deletedAssignmentIds) && msg.deletedAssignmentIds.length > 0) {
+            const curDel = getLocalDeletedAssignmentIds();
+            const delSet = new Set<string>([...curDel, ...msg.deletedAssignmentIds.map(String)]);
+            if (delSet.size !== curDel.length) {
+              safeStorage.setItem(DELETED_ASSIGNMENTS_STORAGE_KEY, JSON.stringify(Array.from(delSet)));
+              didChange = true;
+            }
+          }
+          const delSet = new Set<string>(getLocalDeletedAssignmentIds());
+
           if (msg.mode === 'special' || msg.mode === 'general') {
             const incModeTs = Number(msg.modeUpdatedAt || incTs);
             if (incModeTs >= getLocalVisitationModeUpdatedAt()) {
-              markLocalVisitationModeUpdated(incModeTs);
-              safeStorage.setItem(ACTIVE_VISITATION_MODE_STORAGE_KEY, msg.mode);
+              if (incModeTs > getLocalVisitationModeUpdatedAt()) markLocalVisitationModeUpdated(incModeTs);
+              if (safeStorage.getItem(ACTIVE_VISITATION_MODE_STORAGE_KEY) !== msg.mode) {
+                safeStorage.setItem(ACTIVE_VISITATION_MODE_STORAGE_KEY, msg.mode);
+                didChange = true;
+              }
             }
           }
           if (Array.isArray(msg.assignments)) {
-            safeStorage.setItem(ASSIGNMENTS_STORAGE_KEY, JSON.stringify(msg.assignments));
+            const cleanIncoming = msg.assignments.filter((a: any) => a && a.id && !delSet.has(String(a.id)));
+            const prevRaw = safeStorage.getItem(ASSIGNMENTS_STORAGE_KEY) || '[]';
+            let prevArr: any[] = [];
+            try { prevArr = JSON.parse(prevRaw) || []; } catch { prevArr = []; }
+            // Protect against same-timestamp empty echo wiping local assignments while in special mode
+            const shouldSkipEmptyEcho =
+              incTs === locTs && cleanIncoming.length === 0 && prevArr.length > 0 && msg.mode !== 'general';
+            if (!shouldSkipEmptyEcho) {
+              const nextRaw = JSON.stringify(cleanIncoming);
+              if (prevRaw !== nextRaw) {
+                safeStorage.setItem(ASSIGNMENTS_STORAGE_KEY, nextRaw);
+                didChange = true;
+              }
+            }
           }
           if (msg.specialVisitedMembers && typeof msg.specialVisitedMembers === 'object') {
-            safeStorage.setItem(SPECIAL_VISITED_STORAGE_KEY, JSON.stringify(msg.specialVisitedMembers));
+            const prevSpec = safeStorage.getItem(SPECIAL_VISITED_STORAGE_KEY) || '{}';
+            const nextSpec = JSON.stringify(msg.specialVisitedMembers);
+            if (prevSpec !== nextSpec) {
+              safeStorage.setItem(SPECIAL_VISITED_STORAGE_KEY, nextSpec);
+              didChange = true;
+            }
           }
-          notifySyncListeners();
+          if (incTs > locTs) {
+            markLocalAssignmentsUpdated(incTs);
+          }
+          if (didChange) {
+            notifySyncListeners();
+          }
         }
         return;
       }
@@ -4711,7 +4965,9 @@ function startCloudflareRealtime(): void {
       if (msg.type === 'events_bundle_sync' && msg.payload && typeof msg.payload === 'object') {
         try {
           const evPayload = msg.payload;
-          if (Array.isArray(evPayload.deletedEventIds)) {
+          const incEvTs = Number(evPayload.updatedAt || msg.at || 0);
+          const locEvTs = getLocalEventsUpdatedAt();
+          if (Array.isArray(evPayload.deletedEventIds) && evPayload.deletedEventIds.length > 0) {
             const rawDelEvs = safeStorage.getItem(DELETED_EVENTS_STORAGE_KEY);
             const localDelEvs: string[] = rawDelEvs ? JSON.parse(rawDelEvs) : [];
             const delEvSet = new Set<string>([...(Array.isArray(localDelEvs) ? localDelEvs : []), ...evPayload.deletedEventIds]);
@@ -4720,8 +4976,16 @@ function startCloudflareRealtime(): void {
           const rawDelEvs = safeStorage.getItem(DELETED_EVENTS_STORAGE_KEY);
           const delEvSet = new Set<string>(rawDelEvs ? JSON.parse(rawDelEvs) : []);
 
+          // Ignore strictly older stale broadcasts from slow/offline devices
+          if (incEvTs > 0 && locEvTs > 0 && incEvTs < locEvTs) {
+            return;
+          }
+          if (incEvTs > locEvTs) {
+            markLocalEventsUpdated(incEvTs);
+          }
+
           if (Array.isArray(evPayload.communityEvents)) {
-            const cleanEvs = evPayload.communityEvents
+            const cleanIncoming = evPayload.communityEvents
               .filter((ev: any) => ev && ev.id && !delEvSet.has(ev.id))
               .map((ev: any) => {
                 if (typeof ev.imageUrl === 'string' && ev.imageUrl.startsWith('__D1_ANN_IMAGE_REF__:')) {
@@ -4730,16 +4994,24 @@ function startCloudflareRealtime(): void {
                 }
                 return ev;
               });
-            safeStorage.setItem(COMMUNITY_EVENTS_STORAGE_KEY, JSON.stringify(cleanEvs));
+            const localEvs: any[] = JSON.parse(safeStorage.getItem(COMMUNITY_EVENTS_STORAGE_KEY) || '[]');
+            const { merged } = mergeRecordsByTimestamp(localEvs, cleanIncoming, delEvSet);
+            safeStorage.setItem(COMMUNITY_EVENTS_STORAGE_KEY, JSON.stringify(merged));
           }
           if (Array.isArray(evPayload.eventGroups)) {
-            safeStorage.setItem(EVENT_GROUPS_STORAGE_KEY, JSON.stringify(evPayload.eventGroups));
+            const localArr: any[] = JSON.parse(safeStorage.getItem(EVENT_GROUPS_STORAGE_KEY) || '[]');
+            const { merged } = mergeRecordsByTimestamp(localArr, evPayload.eventGroups);
+            safeStorage.setItem(EVENT_GROUPS_STORAGE_KEY, JSON.stringify(merged));
           }
           if (Array.isArray(evPayload.eventRegistrations)) {
-            safeStorage.setItem(EVENT_REGISTRATIONS_STORAGE_KEY, JSON.stringify(evPayload.eventRegistrations));
+            const localArr: any[] = JSON.parse(safeStorage.getItem(EVENT_REGISTRATIONS_STORAGE_KEY) || '[]');
+            const { merged } = mergeRecordsByTimestamp(localArr, evPayload.eventRegistrations);
+            safeStorage.setItem(EVENT_REGISTRATIONS_STORAGE_KEY, JSON.stringify(merged));
           }
           if (Array.isArray(evPayload.eventPayments)) {
-            safeStorage.setItem(EVENT_PAYMENTS_STORAGE_KEY, JSON.stringify(evPayload.eventPayments));
+            const localArr: any[] = JSON.parse(safeStorage.getItem(EVENT_PAYMENTS_STORAGE_KEY) || '[]');
+            const { merged } = mergeRecordsByTimestamp(localArr, evPayload.eventPayments);
+            safeStorage.setItem(EVENT_PAYMENTS_STORAGE_KEY, JSON.stringify(merged));
           }
           if (Array.isArray(evPayload.eventBuses)) {
             safeStorage.setItem(EVENT_BUSES_STORAGE_KEY, JSON.stringify(evPayload.eventBuses));
@@ -4748,7 +5020,9 @@ function startCloudflareRealtime(): void {
             safeStorage.setItem(EVENT_ATTENDANCES_STORAGE_KEY, JSON.stringify(evPayload.eventAttendances));
           }
           if (Array.isArray(evPayload.eventAuditLogs)) {
-            safeStorage.setItem(EVENT_AUDIT_LOGS_STORAGE_KEY, JSON.stringify(evPayload.eventAuditLogs));
+            const localArr: any[] = JSON.parse(safeStorage.getItem(EVENT_AUDIT_LOGS_STORAGE_KEY) || '[]');
+            const { merged } = mergeRecordsByTimestamp(localArr, evPayload.eventAuditLogs);
+            safeStorage.setItem(EVENT_AUDIT_LOGS_STORAGE_KEY, JSON.stringify(merged));
           }
           if (Array.isArray(evPayload.eventStaffAssignments)) {
             safeStorage.setItem(EVENT_STAFF_ASSIGNMENTS_STORAGE_KEY, JSON.stringify(evPayload.eventStaffAssignments));
@@ -4760,8 +5034,70 @@ function startCloudflareRealtime(): void {
         } catch {}
         return;
       }
-      if (msg.type === 'd1_mutation' || msg.type === 'announcement') {
-        storageService.fetchLatestServerData().then(() => notifySyncListeners()).catch(() => {});
+      if (msg.type === 'kahoot_bundle_sync' && msg.payload && typeof msg.payload === 'object') {
+        try {
+          const khPayload = msg.payload;
+          const incKhTs = Number(khPayload.updatedAt || msg.at || 0);
+          const locKhTs = getLocalKahootUpdatedAt();
+          if (Array.isArray(khPayload.deletedKahootQuizIds) && khPayload.deletedKahootQuizIds.length > 0) {
+            const delSet = storageService.getDeletedKahootQuizIds();
+            khPayload.deletedKahootQuizIds.forEach((id: any) => { if (id) delSet.add(String(id)); });
+            safeStorage.setItem(DELETED_KAHOOT_QUIZZES_STORAGE_KEY, JSON.stringify(Array.from(delSet)));
+          }
+          if (incKhTs > 0 && locKhTs > 0 && incKhTs < locKhTs) {
+            return;
+          }
+          if (incKhTs > locKhTs) {
+            markLocalKahootUpdated(incKhTs);
+          }
+          const delSet = storageService.getDeletedKahootQuizIds();
+          delSet.add('quiz_daniel_three_youths');
+
+          if (Array.isArray(khPayload.kahootQuizzes)) {
+            const localQuizzes = storageService.getKahootQuizzes();
+            const { merged } = mergeRecordsByTimestamp(localQuizzes, khPayload.kahootQuizzes, delSet);
+            const sorted = merged
+              .map((q: any) => ({ ...q, isPublished: q.isPublished !== false }))
+              .sort((a: any, b: any) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime());
+            safeStorage.setItem(KAHOOT_QUIZZES_STORAGE_KEY, JSON.stringify(sorted));
+          }
+          if (khPayload.kahootSessions && typeof khPayload.kahootSessions === 'object') {
+            const localSessions = storageService.getKahootSessions();
+            const { merged } = mergeKahootSessionsMap(localSessions, khPayload.kahootSessions, true);
+            safeStorage.setItem(KAHOOT_SESSIONS_STORAGE_KEY, JSON.stringify(merged));
+          }
+          if (Array.isArray(khPayload.kahootSoloScores)) {
+            const localScores = storageService.getKahootSoloScores();
+            const map = new Map<string, KahootSoloScore>();
+            localScores.forEach(s => { if (s && s.quizId && s.playerId && !delSet.has(s.quizId)) map.set(`${s.quizId}__${s.playerId}`, s); });
+            khPayload.kahootSoloScores.forEach((ss: KahootSoloScore) => {
+              if (!ss || !ss.quizId || !ss.playerId || delSet.has(ss.quizId)) return;
+              const k = `${ss.quizId}__${ss.playerId}`;
+              const prev = map.get(k);
+              const prevTs = new Date(prev?.updatedAt || prev?.completedAt || 0).getTime();
+              const nextTs = new Date(ss.updatedAt || ss.completedAt || 0).getTime();
+              if (!prev || nextTs >= prevTs || ss.score > prev.score) {
+                map.set(k, ss);
+              }
+            });
+            const mergedScores = Array.from(map.values()).sort((a, b) => b.score - a.score);
+            safeStorage.setItem('kahoot_solo_scores', JSON.stringify(mergedScores));
+          }
+          if (Array.isArray(khPayload.kahootQuestionBank)) {
+            const localBank = storageService.getKahootQuestionBank();
+            const { merged } = mergeRecordsByTimestamp(localBank, khPayload.kahootQuestionBank);
+            safeStorage.setItem(KAHOOT_QUESTION_BANK_STORAGE_KEY, JSON.stringify(merged));
+          }
+          notifySyncListeners();
+        } catch {}
+        return;
+      }
+      if (msg.type === 'announcement') {
+        storageService.fetchLiveAnnouncementsFromCloud(false).catch(() => {});
+        return;
+      }
+      if (msg.type === 'd1_mutation') {
+        scheduleDebouncedServerSync(700);
       }
     });
   } catch {}
@@ -5618,9 +5954,10 @@ export const storageService = {
     const needInitialForce = needsV35AttReset || this.getRegistrants().length <= 2;
     this.fetchLatestServerData(needInitialForce).then(() => notifySyncListeners()).catch(() => {});
 
-    // 3. Throttled Wake-Up Sync (iOS Safari BFCache / Lock / Tab-Switch recovery + WebSocket zombie ping-check)
+    // 3. Throttled Wake-Up Sync (iOS Safari BFCache / Lock / Tab-Switch / Wi-Fi<->5G recovery + flush on background)
     let lastWakeupSyncAt = Date.now();
-    const triggerImmediateWakeupSync = (force = false) => {
+    let hiddenSinceAt = 0;
+    const triggerImmediateWakeupSync = (force = false, forceReconnectWs = false) => {
       if (isPollingFrozen()) return;
       if (typeof document !== 'undefined' && document.hidden) return;
       const now = Date.now();
@@ -5628,38 +5965,53 @@ export const storageService = {
       lastWakeupSyncAt = now;
       invalidateCloudflareEdgeVersion();
       startCloudflareRealtime();
-      pingAndVerifyCloudflareRealtime();
+      if (forceReconnectWs) {
+        forceReconnectCloudflareRealtime();
+      } else {
+        pingAndVerifyCloudflareRealtime();
+      }
       this.fetchLatestServerData(force).then(() => notifySyncListeners()).catch(() => {});
     };
 
-    window.addEventListener('pageshow', () => {
-      // Unconditionally verify WebSocket & sync on iOS Safari pageshow (persisted OR fresh wake from sleep)
-      triggerImmediateWakeupSync(true);
+    window.addEventListener('pageshow', (ev) => {
+      // Unconditionally force clean WebSocket & sync on iOS Safari pageshow (persisted BFCache OR wake from sleep)
+      triggerImmediateWakeupSync(true, Boolean((ev as PageTransitionEvent)?.persisted));
+    });
+
+    window.addEventListener('pagehide', () => {
+      // Flush any pending debounced Cloudflare writes using keepalive before iOS suspends the page
+      flushPendingCloudflareSlices();
     });
 
     document.addEventListener('visibilitychange', () => {
-      if (document.visibilityState === 'visible') {
-        triggerImmediateWakeupSync(false);
+      if (document.visibilityState === 'hidden') {
+        hiddenSinceAt = Date.now();
+        flushPendingCloudflareSlices();
+      } else if (document.visibilityState === 'visible') {
+        const wasHiddenMs = hiddenSinceAt > 0 ? Date.now() - hiddenSinceAt : 0;
+        hiddenSinceAt = 0;
+        // On iPhone/mobile, TCP WebSockets silently die after >4s in background -> force instant clean reconnect
+        triggerImmediateWakeupSync(wasHiddenMs > 4000, wasHiddenMs > 4000);
       }
     });
 
     window.addEventListener('focus', () => {
-      triggerImmediateWakeupSync(false);
+      triggerImmediateWakeupSync(false, false);
     });
 
     // Listen to Service Worker push sync signals
     if ('serviceWorker' in navigator) {
       navigator.serviceWorker.addEventListener('message', (event) => {
         if (event.data && event.data.type === 'FORCE_CLOUDFLARE_SYNC') {
-          triggerImmediateWakeupSync(true);
+          triggerImmediateWakeupSync(true, false);
         }
       });
     }
 
-    // Listen to device network transitions
+    // Listen to device network transitions (e.g. iPhone switching Wi-Fi <-> 5G)
     window.addEventListener('online', () => {
       isOfflineMode = false;
-      triggerImmediateWakeupSync(true);
+      triggerImmediateWakeupSync(true, true);
       startServerSSE();
     });
 
@@ -5677,7 +6029,15 @@ export const storageService = {
     members: Registrant[];
     attendance: AttendanceRecord[];
     announcements: Announcement[];
-    attendanceSession: ReturnType<typeof storageService.getAttendanceSession>;
+    attendanceSession: {
+      isActive: boolean;
+      startTime?: number;
+      endTime: number;
+      durationMinutes: number;
+      startedBy?: string;
+      startedAt?: string;
+      updatedAt?: number;
+    };
   }> {
     isFetchingServerDataInFlight = false;
     invalidateCloudflareEdgeVersion();
@@ -5786,10 +6146,11 @@ export const storageService = {
     if (!force && typeof document !== 'undefined' && document.hidden) {
       return { success: true, hasLocalChanges: false, newCount: inMemoryRegistrants ? inMemoryRegistrants.length : 0 };
     }
-    if (!force && isFetchingServerDataInFlight) {
-      return { success: true, hasLocalChanges: false, newCount: inMemoryRegistrants ? inMemoryRegistrants.length : 0 };
+    if (inFlightServerFetchPromise) {
+      return inFlightServerFetchPromise;
     }
     isFetchingServerDataInFlight = true;
+    const runFetch = (async (): Promise<{ success: boolean; hasLocalChanges: boolean; newCount?: number }> => {
     try {
     unblacklistRestoredFourOnce();
     // One-time v35 purge of legacy stale browser attendance revocations/deletions/cache so restored DB records (13.11=66 & 20.11=81) appear 100% immediately on every device
@@ -6193,31 +6554,89 @@ export const storageService = {
             }
           }
 
-          if (Array.isArray(d1Data.kahootQuizzes)) {
+          // Full Kahoot Competitions ingestion directly from Cloudflare D1 (quizzes + tombstones + sessions + solo scores + question bank)
+          if (Array.isArray(d1Data.deletedKahootQuizIds) && d1Data.deletedKahootQuizIds.length > 0) {
+            const delQuizzes = this.getDeletedKahootQuizIds();
+            let delChanged = false;
+            d1Data.deletedKahootQuizIds.forEach((id: any) => {
+              if (id && !delQuizzes.has(String(id))) {
+                delQuizzes.add(String(id));
+                delChanged = true;
+              }
+            });
+            if (delChanged) {
+              safeStorage.setItem(DELETED_KAHOOT_QUIZZES_STORAGE_KEY, JSON.stringify(Array.from(delQuizzes)));
+              hasLocalChanges = true;
+            }
+          }
+
+          if (!isKahootMutationLocked()) {
             const delQuizzes = this.getDeletedKahootQuizIds();
             delQuizzes.add('quiz_daniel_three_youths');
-            const currentQuizzes = this.getKahootQuizzes();
-            const quizMap = new Map<string, KahootQuiz>();
-            const nowMs = Date.now();
-            currentQuizzes.forEach(q => {
-              if (q && q.id && !delQuizzes.has(q.id)) {
-                const updatedMs = new Date(q.updatedAt || q.createdAt || 0).getTime();
-                if (nowMs - updatedMs < 10000) {
-                  quizMap.set(q.id, { ...q, isPublished: q.isPublished !== false });
+            const incKhTs = Number(d1Data.kahootUpdatedAt || 0);
+            const locKhTs = getLocalKahootUpdatedAt();
+            if (incKhTs > locKhTs) {
+              markLocalKahootUpdated(incKhTs);
+            }
+
+            if (Array.isArray(d1Data.kahootQuizzes)) {
+              const currentQuizzes = this.getKahootQuizzes();
+              // Merge by timestamp minus tombstones (NEVER drop local quizzes after 10s when remote is stale/empty)
+              const { merged: mergedRaw } = mergeRecordsByTimestamp(currentQuizzes, d1Data.kahootQuizzes, delQuizzes);
+              const mergedQuizzes = mergedRaw
+                .map(q => ({ ...q, isPublished: q.isPublished !== false }))
+                .sort((a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime());
+              if (JSON.stringify(currentQuizzes) !== JSON.stringify(mergedQuizzes)) {
+                safeStorage.setItem(KAHOOT_QUIZZES_STORAGE_KEY, JSON.stringify(mergedQuizzes));
+                hasLocalChanges = true;
+              }
+            }
+
+            if (d1Data.kahootSessions && typeof d1Data.kahootSessions === 'object') {
+              const localSessions = this.getKahootSessions();
+              const { merged: mergedSessions, changed: sessChanged } = mergeKahootSessionsMap(
+                localSessions,
+                d1Data.kahootSessions,
+                incKhTs >= locKhTs
+              );
+              if (sessChanged) {
+                safeStorage.setItem(KAHOOT_SESSIONS_STORAGE_KEY, JSON.stringify(mergedSessions));
+                hasLocalChanges = true;
+              }
+            }
+
+            if (Array.isArray(d1Data.kahootSoloScores)) {
+              const localScores = this.getKahootSoloScores();
+              const scoreMap = new Map<string, KahootSoloScore>();
+              localScores.forEach(s => {
+                if (s && s.quizId && s.playerId && !delQuizzes.has(s.quizId)) {
+                  scoreMap.set(`${s.quizId}__${s.playerId}`, s);
                 }
+              });
+              d1Data.kahootSoloScores.forEach((ss: KahootSoloScore) => {
+                if (!ss || !ss.quizId || !ss.playerId || delQuizzes.has(ss.quizId)) return;
+                const k = `${ss.quizId}__${ss.playerId}`;
+                const prev = scoreMap.get(k);
+                const prevTs = new Date(prev?.updatedAt || prev?.completedAt || 0).getTime();
+                const nextTs = new Date(ss.updatedAt || ss.completedAt || 0).getTime();
+                if (!prev || nextTs >= prevTs || ss.score > prev.score) {
+                  scoreMap.set(k, ss);
+                }
+              });
+              const mergedScores = Array.from(scoreMap.values()).sort((a, b) => b.score - a.score);
+              if (JSON.stringify(localScores) !== JSON.stringify(mergedScores)) {
+                safeStorage.setItem('kahoot_solo_scores', JSON.stringify(mergedScores));
+                hasLocalChanges = true;
               }
-            });
-            d1Data.kahootQuizzes.forEach((sq: KahootQuiz) => {
-              if (sq && sq.id && !delQuizzes.has(sq.id)) {
-                quizMap.set(sq.id, { ...(quizMap.get(sq.id) || {}), ...sq, isPublished: sq.isPublished !== false });
+            }
+
+            if (Array.isArray(d1Data.kahootQuestionBank) && d1Data.kahootQuestionBank.length > 0) {
+              const localBank = this.getKahootQuestionBank();
+              const { merged: mergedBank, changed: bankChanged } = mergeRecordsByTimestamp(localBank, d1Data.kahootQuestionBank);
+              if (bankChanged) {
+                safeStorage.setItem(KAHOOT_QUESTION_BANK_STORAGE_KEY, JSON.stringify(mergedBank));
+                hasLocalChanges = true;
               }
-            });
-            const mergedQuizzes = Array.from(quizMap.values()).sort(
-              (a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime()
-            );
-            if (JSON.stringify(currentQuizzes) !== JSON.stringify(mergedQuizzes)) {
-              safeStorage.setItem(KAHOOT_QUIZZES_STORAGE_KEY, JSON.stringify(mergedQuizzes));
-              hasLocalChanges = true;
             }
           }
 
@@ -6228,10 +6647,17 @@ export const storageService = {
           }
 
           if (d1Data.visitationMode === 'general' || d1Data.visitationMode === 'special') {
-            const incModeTs = Number(d1Data.visitationModeUpdatedAt || d1Data.assignmentsUpdatedAt || 0);
+            const incModeTs = Number(d1Data.visitationModeUpdatedAt || 0);
             const locModeTs = getLocalVisitationModeUpdatedAt();
-            const hasIncomingAssignments = Array.isArray(d1Data.assignments) && d1Data.assignments.length > 0;
-            const resolvedIncomingMode = hasIncomingAssignments && d1Data.visitationMode === 'general' && Number(d1Data.assignmentsUpdatedAt || 0) >= Number(d1Data.visitationModeUpdatedAt || 0)
+            const delAsgnSetForMode = new Set<string>([
+              ...getLocalDeletedAssignmentIds(),
+              ...(Array.isArray(d1Data.deletedAssignmentIds) ? d1Data.deletedAssignmentIds.map(String) : [])
+            ]);
+            const cleanIncomingForMode = Array.isArray(d1Data.assignments)
+              ? d1Data.assignments.filter((a: any) => a && a.id && !delAsgnSetForMode.has(String(a.id)))
+              : [];
+            const hasIncomingAssignments = cleanIncomingForMode.length > 0;
+            const resolvedIncomingMode = hasIncomingAssignments && d1Data.visitationMode === 'general' && Number(d1Data.assignmentsUpdatedAt || 0) >= incModeTs
               ? 'special'
               : d1Data.visitationMode;
             const canApplyMode = incModeTs > 0
@@ -6244,7 +6670,7 @@ export const storageService = {
               }
               if (curMode !== resolvedIncomingMode) {
                 safeStorage.setItem(ACTIVE_VISITATION_MODE_STORAGE_KEY, resolvedIncomingMode);
-                if (resolvedIncomingMode === 'general' && !hasIncomingAssignments) {
+                if (resolvedIncomingMode === 'general' && !hasIncomingAssignments && incModeTs > getLocalAssignmentsUpdatedAt()) {
                   safeStorage.setItem(ASSIGNMENTS_STORAGE_KEY, JSON.stringify([]));
                 }
                 hasLocalChanges = true;
@@ -6262,39 +6688,53 @@ export const storageService = {
           }
 
           if (!isAssignmentsLocked()) {
-            const incAsgnTs = Number(d1Data.assignmentsUpdatedAt || d1Data.visitationModeUpdatedAt || 0);
+            const delSet = new Set<string>(getLocalDeletedAssignmentIds());
+            const incAsgnTs = Number(d1Data.assignmentsUpdatedAt || 0);
             const locAsgnTs = getLocalAssignmentsUpdatedAt();
             const currentAssignmentsStr = safeStorage.getItem(ASSIGNMENTS_STORAGE_KEY) || '[]';
             let localAsgnArr: any[] = [];
             try { localAsgnArr = JSON.parse(currentAssignmentsStr) || []; } catch { localAsgnArr = []; }
 
             if (Array.isArray(d1Data.assignments)) {
+              const cleanRemoteAsgns = d1Data.assignments.filter((a: any) => a && a.id && !delSet.has(String(a.id)));
+              const effectiveMode = safeStorage.getItem(ACTIVE_VISITATION_MODE_STORAGE_KEY) === 'special' ? 'special' : 'general';
               const canApplyAssignments =
                 incAsgnTs > locAsgnTs ||
-                (incAsgnTs === locAsgnTs && (d1Data.assignments.length > 0 || safeStorage.getItem(ACTIVE_VISITATION_MODE_STORAGE_KEY) === 'general')) ||
-                (localAsgnArr.length === 0 && d1Data.assignments.length > 0);
+                (incAsgnTs === locAsgnTs && (cleanRemoteAsgns.length > 0 || (effectiveMode === 'general' && Number(d1Data.visitationModeUpdatedAt || 0) >= locAsgnTs))) ||
+                (localAsgnArr.length === 0 && cleanRemoteAsgns.length > 0);
               if (canApplyAssignments) {
-                const nextAsgnStr = JSON.stringify(d1Data.assignments);
-                if (incAsgnTs > locAsgnTs) {
-                  markLocalAssignmentsUpdated(incAsgnTs);
-                }
-                if (currentAssignmentsStr !== nextAsgnStr) {
-                  safeStorage.setItem(ASSIGNMENTS_STORAGE_KEY, nextAsgnStr);
-                  hasLocalChanges = true;
-                }
-                if (d1Data.assignments.length > 0 && safeStorage.getItem(ACTIVE_VISITATION_MODE_STORAGE_KEY) !== 'special' && !isVisitationModeLocked()) {
-                  safeStorage.setItem(ACTIVE_VISITATION_MODE_STORAGE_KEY, 'special');
-                  hasLocalChanges = true;
+                // Never wipe non-empty local assignments with an unversioned/stale empty payload while still in special mode
+                const isAccidentalWipe =
+                  cleanRemoteAsgns.length === 0 &&
+                  localAsgnArr.length > 0 &&
+                  effectiveMode === 'special' &&
+                  incAsgnTs <= locAsgnTs;
+                if (!isAccidentalWipe) {
+                  const nextAsgnStr = JSON.stringify(cleanRemoteAsgns);
+                  if (incAsgnTs > locAsgnTs) {
+                    markLocalAssignmentsUpdated(incAsgnTs);
+                  }
+                  if (currentAssignmentsStr !== nextAsgnStr) {
+                    safeStorage.setItem(ASSIGNMENTS_STORAGE_KEY, nextAsgnStr);
+                    hasLocalChanges = true;
+                  }
+                  if (cleanRemoteAsgns.length > 0 && safeStorage.getItem(ACTIVE_VISITATION_MODE_STORAGE_KEY) !== 'special' && !isVisitationModeLocked()) {
+                    safeStorage.setItem(ACTIVE_VISITATION_MODE_STORAGE_KEY, 'special');
+                    hasLocalChanges = true;
+                  }
                 }
               }
             }
 
             if (d1Data.specialVisitedMembers && typeof d1Data.specialVisitedMembers === 'object') {
               const rawSpecLocal = safeStorage.getItem(SPECIAL_VISITED_STORAGE_KEY) || '{}';
-              const nextSpecStr = JSON.stringify(d1Data.specialVisitedMembers);
-              if (rawSpecLocal !== nextSpecStr) {
-                safeStorage.setItem(SPECIAL_VISITED_STORAGE_KEY, nextSpecStr);
-                hasLocalChanges = true;
+              const hasRemoteSpec = Object.keys(d1Data.specialVisitedMembers).length > 0;
+              if (incAsgnTs >= locAsgnTs || (rawSpecLocal === '{}' && hasRemoteSpec)) {
+                const nextSpecStr = JSON.stringify(d1Data.specialVisitedMembers);
+                if (rawSpecLocal !== nextSpecStr) {
+                  safeStorage.setItem(SPECIAL_VISITED_STORAGE_KEY, nextSpecStr);
+                  hasLocalChanges = true;
+                }
               }
             }
           }
@@ -6311,9 +6751,18 @@ export const storageService = {
 
           if (Date.now() - lastNotesMutationAt >= 4000 && Array.isArray(d1Data.visitationNotes)) {
             const delSet = this.getDeletedVisitationNoteIds();
-            const cleanNotes = d1Data.visitationNotes.filter((n: any) => n && n.id && !delSet.has(n.id));
             const rawNotes = safeStorage.getItem(VISITATION_NOTES_STORAGE_KEY) || '[]';
-            const nextNotesStr = JSON.stringify(cleanNotes);
+            let localNotes: any[] = [];
+            try { localNotes = JSON.parse(rawNotes) || []; } catch { localNotes = []; }
+            const noteMap = new Map<string, any>();
+            (Array.isArray(localNotes) ? localNotes : []).forEach((n: any) => {
+              if (n && n.id && !delSet.has(n.id)) noteMap.set(n.id, n);
+            });
+            d1Data.visitationNotes.forEach((n: any) => {
+              if (n && n.id && !delSet.has(n.id)) noteMap.set(n.id, n);
+            });
+            const mergedNotes = Array.from(noteMap.values());
+            const nextNotesStr = JSON.stringify(mergedNotes);
             if (rawNotes !== nextNotesStr) {
               safeStorage.setItem(VISITATION_NOTES_STORAGE_KEY, nextNotesStr);
               hasLocalChanges = true;
@@ -6364,13 +6813,20 @@ export const storageService = {
           if (!isEventsMutationLocked()) {
             const rawDelEvs = safeStorage.getItem(DELETED_EVENTS_STORAGE_KEY);
             const delEvSet = new Set<string>(rawDelEvs ? JSON.parse(rawDelEvs) : []);
+            const incEvTs = Number(d1Data.eventsUpdatedAt || 0);
+            const locEvTs = getLocalEventsUpdatedAt();
+            let eventsAnyChanged = false;
+            if (incEvTs > locEvTs) {
+              markLocalEventsUpdated(incEvTs);
+            }
 
             if (Array.isArray(d1Data.communityEvents)) {
               const localEvs: any[] = JSON.parse(safeStorage.getItem(COMMUNITY_EVENTS_STORAGE_KEY) || '[]');
-              const authoritativeEvs = d1Data.communityEvents.filter((ev: any) => ev && ev.id && !delEvSet.has(ev.id));
-              if (JSON.stringify(localEvs) !== JSON.stringify(authoritativeEvs)) {
-                safeStorage.setItem(COMMUNITY_EVENTS_STORAGE_KEY, JSON.stringify(authoritativeEvs));
+              const { merged, changed } = mergeRecordsByTimestamp(localEvs, d1Data.communityEvents, delEvSet);
+              if (changed) {
+                safeStorage.setItem(COMMUNITY_EVENTS_STORAGE_KEY, JSON.stringify(merged));
                 hasLocalChanges = true;
+                eventsAnyChanged = true;
               }
             }
             if (Array.isArray(d1Data.eventGroups) && d1Data.eventGroups.length > 0) {
@@ -6379,6 +6835,7 @@ export const storageService = {
               if (changed) {
                 safeStorage.setItem(EVENT_GROUPS_STORAGE_KEY, JSON.stringify(merged));
                 hasLocalChanges = true;
+                eventsAnyChanged = true;
               }
             }
             if (Array.isArray(d1Data.eventRegistrations) && d1Data.eventRegistrations.length > 0) {
@@ -6387,6 +6844,7 @@ export const storageService = {
               if (changed) {
                 safeStorage.setItem(EVENT_REGISTRATIONS_STORAGE_KEY, JSON.stringify(merged));
                 hasLocalChanges = true;
+                eventsAnyChanged = true;
               }
             }
             if (Array.isArray(d1Data.eventPayments) && d1Data.eventPayments.length > 0) {
@@ -6395,6 +6853,7 @@ export const storageService = {
               if (changed) {
                 safeStorage.setItem(EVENT_PAYMENTS_STORAGE_KEY, JSON.stringify(merged));
                 hasLocalChanges = true;
+                eventsAnyChanged = true;
               }
             }
             if (Array.isArray(d1Data.eventBuses)) {
@@ -6404,6 +6863,7 @@ export const storageService = {
                 if (changed) {
                   safeStorage.setItem(EVENT_BUSES_STORAGE_KEY, JSON.stringify(merged));
                   hasLocalChanges = true;
+                  eventsAnyChanged = true;
                 }
               }
             }
@@ -6414,6 +6874,7 @@ export const storageService = {
                 if (changed) {
                   safeStorage.setItem(EVENT_ATTENDANCES_STORAGE_KEY, JSON.stringify(merged));
                   hasLocalChanges = true;
+                  eventsAnyChanged = true;
                 }
               }
             }
@@ -6424,6 +6885,7 @@ export const storageService = {
               if (changed || JSON.stringify(localArr) !== JSON.stringify(sorted)) {
                 safeStorage.setItem(EVENT_AUDIT_LOGS_STORAGE_KEY, JSON.stringify(sorted));
                 hasLocalChanges = true;
+                eventsAnyChanged = true;
               }
             }
             if (Array.isArray(d1Data.eventStaffAssignments)) {
@@ -6432,7 +6894,11 @@ export const storageService = {
               if (changed) {
                 safeStorage.setItem(EVENT_STAFF_ASSIGNMENTS_STORAGE_KEY, JSON.stringify(merged));
                 hasLocalChanges = true;
+                eventsAnyChanged = true;
               }
+            }
+            if (eventsAnyChanged && typeof window !== 'undefined') {
+              window.dispatchEvent(new Event('storage_updated'));
             }
           }
 
@@ -6475,10 +6941,10 @@ export const storageService = {
       }
     }
 
-    // 2. Direct Sync from backend Express API (/api/data) when available (on 3fetyayouth.online only used as fallback if Step 1 returned 0 members)
-    const skipRedundantSameOriginDataFetch =
-      isSameOriginCloudflareWorkerHost() && isCloudflareConnected && d1ActiveRegistrantIds.size > 0;
-    if (isExpressBackendAvailable !== false && !skipRedundantSameOriginDataFetch) {
+    // 2. Direct Sync from backend Express API (/api/data) ONLY as offline fallback when Cloudflare D1 did not already succeed
+    const skipRedundantExpressDataFetch =
+      isCloudflareConnected && (d1ActiveRegistrantIds.size > 0 || isSameOriginCloudflareWorkerHost());
+    if (isExpressBackendAvailable !== false && !skipRedundantExpressDataFetch) {
       try {
         const res = await fetch('/api/data');
         const contentType = res.headers.get('content-type') || '';
@@ -6782,7 +7248,7 @@ export const storageService = {
               const currentMode = safeStorage.getItem(ACTIVE_VISITATION_MODE_STORAGE_KEY);
               if (currentMode !== serverData.visitationMode) {
                 safeStorage.setItem(ACTIVE_VISITATION_MODE_STORAGE_KEY, serverData.visitationMode);
-                if (serverData.visitationMode === 'general') {
+                if (serverData.visitationMode === 'general' && incModeTs > getLocalAssignmentsUpdatedAt()) {
                   safeStorage.setItem(ASSIGNMENTS_STORAGE_KEY, JSON.stringify([]));
                 }
                 hasLocalChanges = true;
@@ -6790,24 +7256,36 @@ export const storageService = {
             }
           }
 
-          // H) Special Assignments & Special Visited Database Sync across devices (Protected by mutation lock)
+          // H) Special Assignments & Special Visited Database Sync across devices (Protected by monotonic timestamp + mutation lock)
           if (!isAssignmentsLocked()) {
+            if (Array.isArray(serverData.deletedAssignmentIds) && serverData.deletedAssignmentIds.length > 0) {
+              const curDel = getLocalDeletedAssignmentIds();
+              const delSet = new Set<string>([...curDel, ...serverData.deletedAssignmentIds.map(String)]);
+              if (delSet.size !== curDel.length) {
+                safeStorage.setItem(DELETED_ASSIGNMENTS_STORAGE_KEY, JSON.stringify(Array.from(delSet)));
+              }
+            }
+            const delSet = new Set<string>(getLocalDeletedAssignmentIds());
+            const incAsgnTs = Number(serverData.assignmentsUpdatedAt || 0);
+            const locAsgnTs = getLocalAssignmentsUpdatedAt();
             const effectiveMode = safeStorage.getItem(ACTIVE_VISITATION_MODE_STORAGE_KEY) || serverData.visitationMode;
-            if (effectiveMode === 'general') {
+            if (effectiveMode === 'general' && Number(serverData.visitationModeUpdatedAt || 0) >= locAsgnTs && incAsgnTs >= locAsgnTs) {
               const rawLocal = safeStorage.getItem(ASSIGNMENTS_STORAGE_KEY);
               if (rawLocal && rawLocal !== '[]') {
                 safeStorage.setItem(ASSIGNMENTS_STORAGE_KEY, JSON.stringify([]));
                 hasLocalChanges = true;
               }
-            } else if (Array.isArray(serverData.assignments)) {
-              const rawLocal = safeStorage.getItem(ASSIGNMENTS_STORAGE_KEY);
-              const currentAssignments = rawLocal ? JSON.parse(rawLocal) : [];
-              if (JSON.stringify(currentAssignments) !== JSON.stringify(serverData.assignments)) {
-                safeStorage.setItem(ASSIGNMENTS_STORAGE_KEY, JSON.stringify(serverData.assignments));
+            } else if (Array.isArray(serverData.assignments) && incAsgnTs > locAsgnTs) {
+              const cleanServerAssignments = serverData.assignments.filter((a: any) => a && a.id && !delSet.has(String(a.id)));
+              const rawLocal = safeStorage.getItem(ASSIGNMENTS_STORAGE_KEY) || '[]';
+              const nextRaw = JSON.stringify(cleanServerAssignments);
+              markLocalAssignmentsUpdated(incAsgnTs);
+              if (rawLocal !== nextRaw) {
+                safeStorage.setItem(ASSIGNMENTS_STORAGE_KEY, nextRaw);
                 hasLocalChanges = true;
               }
             }
-            if (serverData.specialVisitedMembers && typeof serverData.specialVisitedMembers === 'object') {
+            if (serverData.specialVisitedMembers && typeof serverData.specialVisitedMembers === 'object' && incAsgnTs > locAsgnTs) {
               const rawSpecLocal = safeStorage.getItem(SPECIAL_VISITED_STORAGE_KEY) || '{}';
               const nextSpecStr = JSON.stringify(serverData.specialVisitedMembers);
               if (rawSpecLocal !== nextSpecStr) {
@@ -7154,7 +7632,11 @@ export const storageService = {
     return { success: true, hasLocalChanges, newCount: inMemoryRegistrants.length };
     } finally {
       isFetchingServerDataInFlight = false;
+      inFlightServerFetchPromise = null;
     }
+    })();
+    inFlightServerFetchPromise = runFetch;
+    return runFetch;
   },
 
   setRegistrants(list: Registrant[]): void {
@@ -9812,6 +10294,126 @@ export const storageService = {
     return 'general';
   },
 
+  async fetchLiveSpecialAssignmentsFromCloud(force = false): Promise<{ changed: boolean; assignments: SpecialAssignment[]; mode: 'general' | 'special' }> {
+    if (!force && isAssignmentsLocked()) {
+      return {
+        changed: false,
+        assignments: this.getSpecialAssignments(),
+        mode: this.getActiveVisitationMode()
+      };
+    }
+    let remote = await fetchSpecialVisitationFromCloudflare();
+    if (!remote && !isSameOriginCloudflareWorkerHost() && isExpressBackendAvailable !== false) {
+      try {
+        const res = await fetch('/api/assignments', { cache: 'no-store' });
+        if (res.ok) {
+          const body = await res.json();
+          if (body && body.success !== false) {
+            remote = {
+              assignments: Array.isArray(body.assignments) ? body.assignments : [],
+              specialVisitedMembers: body.specialVisitedMembers && typeof body.specialVisitedMembers === 'object' ? body.specialVisitedMembers : {},
+              deletedAssignmentIds: Array.isArray(body.deletedAssignmentIds) ? body.deletedAssignmentIds.map(String) : [],
+              mode: body.mode === 'special' ? 'special' : 'general',
+              updatedAt: Number(body.updatedAt || 0),
+              modeUpdatedAt: Number(body.modeUpdatedAt || 0)
+            };
+          }
+        }
+      } catch {}
+    }
+
+    if (!remote) {
+      return {
+        changed: false,
+        assignments: this.getSpecialAssignments(),
+        mode: this.getActiveVisitationMode()
+      };
+    }
+
+    // Re-check lock after async network round-trip so an in-flight GET never overwrites a fresh local mutation
+    if (!force && isAssignmentsLocked()) {
+      return {
+        changed: false,
+        assignments: this.getSpecialAssignments(),
+        mode: this.getActiveVisitationMode()
+      };
+    }
+
+    let changed = false;
+    if (Array.isArray(remote.deletedAssignmentIds) && remote.deletedAssignmentIds.length > 0) {
+      const curDel = getLocalDeletedAssignmentIds();
+      const delSet = new Set<string>([...curDel, ...remote.deletedAssignmentIds.map(String)]);
+      if (delSet.size !== curDel.length) {
+        safeStorage.setItem(DELETED_ASSIGNMENTS_STORAGE_KEY, JSON.stringify(Array.from(delSet)));
+        changed = true;
+      }
+    }
+    const delSet = new Set<string>(getLocalDeletedAssignmentIds());
+    const cleanRemote = (remote.assignments || []).filter((a: any) => a && a.id && !delSet.has(String(a.id)));
+
+    const incModeTs = Number(remote.modeUpdatedAt || 0);
+    const locModeTs = getLocalVisitationModeUpdatedAt();
+    const resolvedMode: 'general' | 'special' =
+      cleanRemote.length > 0 && remote.mode === 'general' && Number(remote.updatedAt || 0) >= incModeTs
+        ? 'special'
+        : remote.mode;
+
+    if (incModeTs > locModeTs || (locModeTs === 0 && !isVisitationModeLocked() && (cleanRemote.length > 0 || incModeTs > 0))) {
+      if (incModeTs > locModeTs) markLocalVisitationModeUpdated(incModeTs);
+      if (safeStorage.getItem(ACTIVE_VISITATION_MODE_STORAGE_KEY) !== resolvedMode) {
+        safeStorage.setItem(ACTIVE_VISITATION_MODE_STORAGE_KEY, resolvedMode);
+        changed = true;
+      }
+    }
+
+    const incAsgnTs = Number(remote.updatedAt || 0);
+    const locAsgnTs = getLocalAssignmentsUpdatedAt();
+    const rawLocal = safeStorage.getItem(ASSIGNMENTS_STORAGE_KEY) || '[]';
+    let localArr: any[] = [];
+    try { localArr = JSON.parse(rawLocal) || []; } catch { localArr = []; }
+
+    const canApplyAsgn =
+      incAsgnTs > locAsgnTs ||
+      (incAsgnTs === locAsgnTs && cleanRemote.length > 0) ||
+      (localArr.length === 0 && cleanRemote.length > 0) ||
+      (resolvedMode === 'general' && incModeTs > locAsgnTs);
+
+    if (canApplyAsgn) {
+      const effectiveMode = safeStorage.getItem(ACTIVE_VISITATION_MODE_STORAGE_KEY) === 'special' ? 'special' : 'general';
+      const isAccidentalWipe = cleanRemote.length === 0 && localArr.length > 0 && effectiveMode === 'special' && incAsgnTs <= locAsgnTs;
+      if (!isAccidentalWipe) {
+        const nextRaw = JSON.stringify(cleanRemote);
+        if (incAsgnTs > locAsgnTs) markLocalAssignmentsUpdated(incAsgnTs);
+        if (rawLocal !== nextRaw) {
+          safeStorage.setItem(ASSIGNMENTS_STORAGE_KEY, nextRaw);
+          changed = true;
+        }
+      }
+    }
+
+    if (remote.specialVisitedMembers && typeof remote.specialVisitedMembers === 'object') {
+      const prevSpec = safeStorage.getItem(SPECIAL_VISITED_STORAGE_KEY) || '{}';
+      const hasRemoteSpec = Object.keys(remote.specialVisitedMembers).length > 0;
+      if (incAsgnTs >= locAsgnTs || (prevSpec === '{}' && hasRemoteSpec)) {
+        const nextSpec = JSON.stringify(remote.specialVisitedMembers);
+        if (prevSpec !== nextSpec) {
+          safeStorage.setItem(SPECIAL_VISITED_STORAGE_KEY, nextSpec);
+          changed = true;
+        }
+      }
+    }
+
+    if (changed) {
+      notifySyncListeners();
+    }
+
+    return {
+      changed,
+      assignments: this.getSpecialAssignments(),
+      mode: this.getActiveVisitationMode()
+    };
+  },
+
   setActiveVisitationMode(mode: 'general' | 'special'): void {
     const nowTs = Date.now();
     markLocalVisitationModeUpdated(nowTs);
@@ -9823,7 +10425,7 @@ export const storageService = {
     }
     notifySyncListeners();
 
-    const assignmentsNow = this.getSpecialAssignments();
+    const assignmentsNow = mode === 'general' ? [] : this.getSpecialAssignments();
     const specialVisitedNow = this.getSpecialVisitedMembers();
     const deletedAssignmentIdsNow = getLocalDeletedAssignmentIds();
 
@@ -9833,40 +10435,24 @@ export const storageService = {
       mode,
       updatedAt: nowTs
     });
-    broadcastCloudflareRealtime({
-      type: 'assignments_live_sync',
-      assignments: mode === 'general' ? [] : assignmentsNow,
-      specialVisitedMembers: specialVisitedNow,
-      mode,
-      updatedAt: nowTs,
-      modeUpdatedAt: nowTs
-    });
 
-    // Immediate 0ms D1 special_assignments slice push + system_bundle sync
-    pushStateSliceToCloudflareD1('special_assignments', {
-      visitationMode: mode,
-      visitationModeUpdatedAt: nowTs,
-      assignments: mode === 'general' ? [] : assignmentsNow,
-      assignmentsUpdatedAt: nowTs,
-      specialVisitedMembers: specialVisitedNow,
-      deletedAssignmentIds: deletedAssignmentIdsNow
-    }).catch(() => {});
-    syncSystemStateToCloudflareOwner().catch(() => {});
-
-    // Instant Worker/Express API sync & broadcast across all phones with monotonic updatedAt
-    fetch('/api/visitation-mode', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ mode, updatedAt: nowTs })
-    }).catch(err => console.warn('Could not sync visitation mode to server:', err));
-
-    if (mode === 'general') {
-      fetch('/api/assignments', {
+    // Single authoritative Cloudflare Worker write (atomically updates D1 special_assignments + system_bundle)
+    sendSpecialVisitationRequest(
+      '/api/visitation-mode',
+      {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ assignments: [], mode: 'general', updatedAt: nowTs })
-      }).catch(() => {});
-    }
+        body: JSON.stringify({ mode, updatedAt: nowTs })
+      },
+      {
+        visitationMode: mode,
+        visitationModeUpdatedAt: nowTs,
+        assignments: assignmentsNow,
+        assignmentsUpdatedAt: nowTs,
+        specialVisitedMembers: specialVisitedNow,
+        deletedAssignmentIds: deletedAssignmentIdsNow
+      }
+    );
   },
 
   saveSpecialAssignments(assignments: SpecialAssignment[]): void {
@@ -9884,24 +10470,34 @@ export const storageService = {
       type: 'assignments_live_sync',
       assignments,
       specialVisitedMembers: specialVisitedNow,
+      deletedAssignmentIds: deletedAssignmentIdsNow,
       mode: currentMode,
       updatedAt: nowTs,
       modeUpdatedAt: getLocalVisitationModeUpdatedAt()
     });
-    pushStateSliceToCloudflareD1('special_assignments', {
-      visitationMode: currentMode,
-      visitationModeUpdatedAt: getLocalVisitationModeUpdatedAt(),
-      assignments,
-      assignmentsUpdatedAt: nowTs,
-      specialVisitedMembers: specialVisitedNow,
-      deletedAssignmentIds: deletedAssignmentIdsNow
-    }).catch(() => {});
-    syncSystemStateToCloudflareOwner().catch(() => {});
-    fetch('/api/assignments', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ assignments, mode: currentMode, updatedAt: nowTs, replaceAll: true })
-    }).catch(err => console.warn('Could not sync assignments to server:', err));
+    sendSpecialVisitationRequest(
+      '/api/assignments',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          assignments,
+          specialVisitedMembers: specialVisitedNow,
+          deletedAssignmentIds: deletedAssignmentIdsNow,
+          mode: currentMode,
+          updatedAt: nowTs,
+          replaceAll: true
+        })
+      },
+      {
+        visitationMode: currentMode,
+        visitationModeUpdatedAt: getLocalVisitationModeUpdatedAt(),
+        assignments,
+        assignmentsUpdatedAt: nowTs,
+        specialVisitedMembers: specialVisitedNow,
+        deletedAssignmentIds: deletedAssignmentIdsNow
+      }
+    );
   },
 
   // Special Visited Members isolated database (منفصل تماماً عن النظام العام)
@@ -9926,53 +10522,84 @@ export const storageService = {
     safeStorage.setItem(SPECIAL_VISITED_STORAGE_KEY, JSON.stringify(map));
     const currentMode = safeStorage.getItem(ACTIVE_VISITATION_MODE_STORAGE_KEY) === 'special' ? 'special' : 'general';
     const assignmentsNow = this.getSpecialAssignments();
+    const deletedAssignmentIdsNow = getLocalDeletedAssignmentIds();
     notifySyncListeners();
     broadcastCloudflareRealtime({
       type: 'assignments_live_sync',
       assignments: assignmentsNow,
       specialVisitedMembers: map,
+      deletedAssignmentIds: deletedAssignmentIdsNow,
       mode: currentMode,
       updatedAt: nowTs,
       modeUpdatedAt: getLocalVisitationModeUpdatedAt()
     });
-    pushStateSliceToCloudflareD1('special_assignments', {
-      visitationMode: currentMode,
-      visitationModeUpdatedAt: getLocalVisitationModeUpdatedAt(),
-      assignments: assignmentsNow,
-      assignmentsUpdatedAt: nowTs,
-      specialVisitedMembers: map,
-      deletedAssignmentIds: getLocalDeletedAssignmentIds()
-    }).catch(() => {});
-    syncSystemStateToCloudflareOwner().catch(() => {});
+    sendSpecialVisitationRequest(
+      '/api/assignments',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          assignments: assignmentsNow,
+          specialVisitedMembers: map,
+          deletedAssignmentIds: deletedAssignmentIdsNow,
+          mode: currentMode,
+          updatedAt: nowTs,
+          replaceAll: true
+        })
+      },
+      {
+        visitationMode: currentMode,
+        visitationModeUpdatedAt: getLocalVisitationModeUpdatedAt(),
+        assignments: assignmentsNow,
+        assignmentsUpdatedAt: nowTs,
+        specialVisitedMembers: map,
+        deletedAssignmentIds: deletedAssignmentIdsNow
+      }
+    );
   },
 
-  // Special Assignments (الافتقاد الخاص العشوائي مع المدة المحددة)
+  // Special Assignments (الافتقاد الخاص العشوائي مع المدة المحددة) - Memoized for O(1) repeated reads
   getSpecialAssignments(): SpecialAssignment[] {
     const raw = safeStorage.getItem(ASSIGNMENTS_STORAGE_KEY);
     if (!raw) {
       safeStorage.setItem(ASSIGNMENTS_STORAGE_KEY, JSON.stringify([]));
+      cachedSpecialAssignmentsRaw = '[]';
+      cachedSpecialAssignmentsResult = [];
       return [];
+    }
+    const allRegs = this.getRegistrants();
+    if (
+      cachedSpecialAssignmentsRaw === raw &&
+      cachedSpecialAssignmentsRegsRef === allRegs &&
+      cachedSpecialAssignmentsRegsLen === (allRegs ? allRegs.length : 0) &&
+      cachedSpecialAssignmentsResult
+    ) {
+      return cachedSpecialAssignmentsResult;
     }
     try {
       const assignments: SpecialAssignment[] = JSON.parse(raw);
       if (!Array.isArray(assignments)) return [];
-      const nonMemberRoles = new Set(['servant', 'service_secretary', 'meeting_secretary', 'community_manager', 'community_owner', 'priest']);
-      const allRegs = this.getRegistrants();
       // During cold boot on iPhone before registrants array hydrates, DO NOT strip assignedMemberIds!
       if (!allRegs || allRegs.length === 0) {
+        cachedSpecialAssignmentsRaw = raw;
+        cachedSpecialAssignmentsRegsRef = allRegs;
+        cachedSpecialAssignmentsRegsLen = 0;
+        cachedSpecialAssignmentsResult = assignments;
         return assignments;
       }
+      const nonMemberRoles = new Set(['servant', 'service_secretary', 'meeting_secretary', 'community_manager', 'community_owner', 'priest']);
       const validMemberLookup = new Set<string>();
-      allRegs.forEach(r => {
-        if (!r || r.role !== 'member' || nonMemberRoles.has(r.role)) return;
+      for (let i = 0; i < allRegs.length; i++) {
+        const r = allRegs[i];
+        if (!r || r.role !== 'member' || nonMemberRoles.has(r.role)) continue;
         const base = getBaseMemberId(r.id);
         const bare = base.replace(/^reg_member_/, '');
         validMemberLookup.add(r.id);
         validMemberLookup.add(base);
         validMemberLookup.add(bare);
         if ((r as any).originalId) validMemberLookup.add(String((r as any).originalId));
-      });
-      return assignments.map(a => ({
+      }
+      const filtered = assignments.map(a => ({
         ...a,
         assignedMemberIds: (a.assignedMemberIds || []).filter(id => {
           const base = getBaseMemberId(id);
@@ -9980,6 +10607,11 @@ export const storageService = {
           return validMemberLookup.has(id) || validMemberLookup.has(base) || validMemberLookup.has(bare);
         })
       }));
+      cachedSpecialAssignmentsRaw = raw;
+      cachedSpecialAssignmentsRegsRef = allRegs;
+      cachedSpecialAssignmentsRegsLen = allRegs.length;
+      cachedSpecialAssignmentsResult = filtered;
+      return filtered;
     } catch {
       return [];
     }
@@ -10124,44 +10756,41 @@ export const storageService = {
     const specialVisitedNow = this.getSpecialVisitedMembers();
     const deletedAssignmentIdsNow = getLocalDeletedAssignmentIds();
 
-    // 1. Instant WebSocket broadcast (< 30ms) so servant's iPhone updates without even refreshing
-    broadcastCloudflareRealtime({
-      type: 'visitation_mode_live_sync',
-      mode: 'special',
-      updatedAt: nowTs
-    });
+    // 1. Instant WebSocket broadcast (< 30ms) so servant's phone & other tabs update immediately
     broadcastCloudflareRealtime({
       type: 'assignments_live_sync',
       assignments: allAssignments,
       specialVisitedMembers: specialVisitedNow,
+      deletedAssignmentIds: deletedAssignmentIdsNow,
       mode: 'special',
       updatedAt: nowTs,
       modeUpdatedAt: nowTs
     });
 
-    // 2. Persist immediately (0ms debounce) to Cloudflare D1 special_assignments slice & owner bundle
-    pushStateSliceToCloudflareD1('special_assignments', {
-      visitationMode: 'special',
-      visitationModeUpdatedAt: nowTs,
-      assignments: allAssignments,
-      assignmentsUpdatedAt: nowTs,
-      specialVisitedMembers: specialVisitedNow,
-      deletedAssignmentIds: deletedAssignmentIdsNow
-    }).catch(() => {});
-    syncSystemStateToCloudflareOwner().catch(() => {});
-
-    // 3. Instant central server/worker sync & broadcast so it appears on servant's phone immediately
-    fetch('/api/assignments', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ assignments: allAssignments, newAssignment, mode: 'special', updatedAt: nowTs })
-    }).catch(err => console.warn('Could not sync assignments to server:', err));
-
-    fetch('/api/visitation-mode', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ mode: 'special', updatedAt: nowTs })
-    }).catch(err => console.warn('Could not sync visitation mode to server:', err));
+    // 2. Single authoritative atomic Cloudflare Worker D1 save (updates BOTH special_assignments & system_bundle)
+    sendSpecialVisitationRequest(
+      '/api/assignments',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          assignments: allAssignments,
+          newAssignment,
+          specialVisitedMembers: specialVisitedNow,
+          deletedAssignmentIds: deletedAssignmentIdsNow,
+          mode: 'special',
+          updatedAt: nowTs
+        })
+      },
+      {
+        visitationMode: 'special',
+        visitationModeUpdatedAt: nowTs,
+        assignments: allAssignments,
+        assignmentsUpdatedAt: nowTs,
+        specialVisitedMembers: specialVisitedNow,
+        deletedAssignmentIds: deletedAssignmentIdsNow
+      }
+    );
 
     // Automated Push Notification & System In-App Alert ONLY for the assigned servant (NEVER community owner)
     try {
@@ -10300,26 +10929,34 @@ export const storageService = {
       type: 'assignments_live_sync',
       assignments: nextList,
       specialVisitedMembers: specialVisitedNow,
+      deletedAssignmentIds: deletedAssignmentIdsNow,
       mode: 'special',
       updatedAt: nowTs,
       modeUpdatedAt: getLocalVisitationModeUpdatedAt()
     });
-    pushStateSliceToCloudflareD1('special_assignments', {
-      visitationMode: 'special',
-      visitationModeUpdatedAt: getLocalVisitationModeUpdatedAt(),
-      assignments: nextList,
-      assignmentsUpdatedAt: nowTs,
-      specialVisitedMembers: specialVisitedNow,
-      deletedAssignmentIds: deletedAssignmentIdsNow
-    }).catch(() => {});
-    syncSystemStateToCloudflareOwner().catch(() => {});
-
-    // Instant central server sync & SSE broadcast
-    fetch('/api/assignments', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ assignments: nextList, newAssignment: updated, mode: 'special', updatedAt: nowTs })
-    }).catch(err => console.warn('Could not sync assignments to server:', err));
+    sendSpecialVisitationRequest(
+      '/api/assignments',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          assignments: nextList,
+          newAssignment: updated,
+          specialVisitedMembers: specialVisitedNow,
+          deletedAssignmentIds: deletedAssignmentIdsNow,
+          mode: 'special',
+          updatedAt: nowTs
+        })
+      },
+      {
+        visitationMode: 'special',
+        visitationModeUpdatedAt: getLocalVisitationModeUpdatedAt(),
+        assignments: nextList,
+        assignmentsUpdatedAt: nowTs,
+        specialVisitedMembers: specialVisitedNow,
+        deletedAssignmentIds: deletedAssignmentIdsNow
+      }
+    );
 
     // Automated Push Notification & System In-App Alert for rotation ONLY for the assigned servant
     try {
@@ -10425,25 +11062,35 @@ export const storageService = {
       type: 'assignments_live_sync',
       assignments: nextList,
       specialVisitedMembers: specialVisitedNow,
+      deletedAssignmentIds: deletedAssignmentIdsNow,
       mode: 'special',
       updatedAt: nowTs,
       modeUpdatedAt: getLocalVisitationModeUpdatedAt()
     });
-    pushStateSliceToCloudflareD1('special_assignments', {
-      visitationMode: 'special',
-      visitationModeUpdatedAt: getLocalVisitationModeUpdatedAt(),
-      assignments: nextList,
-      assignmentsUpdatedAt: nowTs,
-      specialVisitedMembers: specialVisitedNow,
-      deletedAssignmentIds: deletedAssignmentIdsNow
-    }).catch(() => {});
-    syncSystemStateToCloudflareOwner().catch(() => {});
-
-    fetch('/api/assignments', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ assignments: nextList, newAssignment: updated, mode: 'special', updatedAt: nowTs, replaceAll: true })
-    }).catch(err => console.warn('Could not sync updated assignment to server:', err));
+    sendSpecialVisitationRequest(
+      '/api/assignments',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          assignments: nextList,
+          newAssignment: updated,
+          specialVisitedMembers: specialVisitedNow,
+          deletedAssignmentIds: deletedAssignmentIdsNow,
+          mode: 'special',
+          updatedAt: nowTs,
+          replaceAll: true
+        })
+      },
+      {
+        visitationMode: 'special',
+        visitationModeUpdatedAt: getLocalVisitationModeUpdatedAt(),
+        assignments: nextList,
+        assignmentsUpdatedAt: nowTs,
+        specialVisitedMembers: specialVisitedNow,
+        deletedAssignmentIds: deletedAssignmentIdsNow
+      }
+    );
 
     return updated;
   },
@@ -10478,25 +11125,35 @@ export const storageService = {
       type: 'assignments_live_sync',
       assignments: nextList,
       specialVisitedMembers: specialVisitedNow,
+      deletedAssignmentIds: deletedAssignmentIdsNow,
       mode: currentMode,
       updatedAt: nowTs,
       modeUpdatedAt: getLocalVisitationModeUpdatedAt()
     });
-    pushStateSliceToCloudflareD1('special_assignments', {
-      visitationMode: currentMode,
-      visitationModeUpdatedAt: getLocalVisitationModeUpdatedAt(),
-      assignments: nextList,
-      assignmentsUpdatedAt: nowTs,
-      specialVisitedMembers: specialVisitedNow,
-      deletedAssignmentIds: deletedAssignmentIdsNow
-    }).catch(() => {});
-    syncSystemStateToCloudflareOwner().catch(() => {});
-
-    fetch('/api/assignments', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ assignments: nextList, newAssignment: updated, mode: currentMode, updatedAt: nowTs, replaceAll: true })
-    }).catch(() => {});
+    sendSpecialVisitationRequest(
+      '/api/assignments',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          assignments: nextList,
+          newAssignment: updated,
+          specialVisitedMembers: specialVisitedNow,
+          deletedAssignmentIds: deletedAssignmentIdsNow,
+          mode: currentMode,
+          updatedAt: nowTs,
+          replaceAll: true
+        })
+      },
+      {
+        visitationMode: currentMode,
+        visitationModeUpdatedAt: getLocalVisitationModeUpdatedAt(),
+        assignments: nextList,
+        assignmentsUpdatedAt: nowTs,
+        specialVisitedMembers: specialVisitedNow,
+        deletedAssignmentIds: deletedAssignmentIdsNow
+      }
+    );
 
     return updated;
   },
@@ -10554,33 +11211,27 @@ export const storageService = {
       type: 'assignments_live_sync',
       assignments: nextList,
       specialVisitedMembers: specialVisitedMap,
+      deletedAssignmentIds: getLocalDeletedAssignmentIds(),
       mode: currentMode,
       updatedAt: nowTs,
       modeUpdatedAt: getLocalVisitationModeUpdatedAt()
     });
-    pushStateSliceToCloudflareD1('special_assignments', {
-      visitationMode: currentMode,
-      visitationModeUpdatedAt: getLocalVisitationModeUpdatedAt(),
-      assignments: nextList,
-      assignmentsUpdatedAt: nowTs,
-      specialVisitedMembers: specialVisitedMap,
-      deletedAssignmentIds: getLocalDeletedAssignmentIds()
-    }).catch(() => {});
-    syncSystemStateToCloudflareOwner().catch(() => {});
-
-    // Call atomic toggle endpoint on server for immediate multi-device sync (Strictly Special Visitation database)
-    fetch(`/api/assignments/${encodeURIComponent(assignmentId)}/toggle-completed`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ memberId, servantName: actorServant })
-    }).catch(err => {
-      console.warn('Fallback assignments post:', err);
-      fetch('/api/assignments', {
+    sendSpecialVisitationRequest(
+      `/api/assignments/${encodeURIComponent(assignmentId)}/toggle-completed`,
+      {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ assignments: nextList, newAssignment: updatedAssignment, updatedAt: nowTs })
-      }).catch(() => {});
-    });
+        body: JSON.stringify({ memberId, servantName: actorServant })
+      },
+      {
+        visitationMode: currentMode,
+        visitationModeUpdatedAt: getLocalVisitationModeUpdatedAt(),
+        assignments: nextList,
+        assignmentsUpdatedAt: nowTs,
+        specialVisitedMembers: specialVisitedMap,
+        deletedAssignmentIds: getLocalDeletedAssignmentIds()
+      }
+    );
 
     return isNowCompleted;
   },
@@ -10634,25 +11285,27 @@ export const storageService = {
       type: 'assignments_live_sync',
       assignments: nextAssignments,
       specialVisitedMembers: specialVisitedMap,
+      deletedAssignmentIds: getLocalDeletedAssignmentIds(),
       mode: currentMode,
       updatedAt: nowTs,
       modeUpdatedAt: getLocalVisitationModeUpdatedAt()
     });
-    pushStateSliceToCloudflareD1('special_assignments', {
-      visitationMode: currentMode,
-      visitationModeUpdatedAt: getLocalVisitationModeUpdatedAt(),
-      assignments: nextAssignments,
-      assignmentsUpdatedAt: nowTs,
-      specialVisitedMembers: specialVisitedMap,
-      deletedAssignmentIds: getLocalDeletedAssignmentIds()
-    }).catch(() => {});
-    syncSystemStateToCloudflareOwner().catch(() => {});
-
-    fetch('/api/visitation/toggle-special', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ memberId, servantName, isVisited: nextState })
-    }).catch(() => {});
+    sendSpecialVisitationRequest(
+      '/api/visitation/toggle-special',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ memberId, servantName, isVisited: nextState })
+      },
+      {
+        visitationMode: currentMode,
+        visitationModeUpdatedAt: getLocalVisitationModeUpdatedAt(),
+        assignments: nextAssignments,
+        assignmentsUpdatedAt: nowTs,
+        specialVisitedMembers: specialVisitedMap,
+        deletedAssignmentIds: getLocalDeletedAssignmentIds()
+      }
+    );
 
     return nextState;
   },
@@ -10673,26 +11326,23 @@ export const storageService = {
       type: 'assignments_live_sync',
       assignments: list,
       specialVisitedMembers: specialVisitedNow,
+      deletedAssignmentIds: delIds,
       mode: currentMode,
       updatedAt: nowTs,
       modeUpdatedAt: getLocalVisitationModeUpdatedAt()
     });
-    pushStateSliceToCloudflareD1('special_assignments', {
-      visitationMode: currentMode,
-      visitationModeUpdatedAt: getLocalVisitationModeUpdatedAt(),
-      assignments: list,
-      assignmentsUpdatedAt: nowTs,
-      specialVisitedMembers: specialVisitedNow,
-      deletedAssignmentIds: delIds
-    }).catch(() => {});
-    syncSystemStateToCloudflareOwner().catch(() => {});
-
-    fetch(`/api/assignments/${encodeURIComponent(assignmentId)}`, { method: 'DELETE' }).catch(() => {});
-    fetch('/api/assignments', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ assignments: list, deletedAssignmentIds: delIds, updatedAt: nowTs, replaceAll: true })
-    }).catch(err => console.warn('Could not sync assignments to server:', err));
+    sendSpecialVisitationRequest(
+      `/api/assignments/${encodeURIComponent(assignmentId)}`,
+      { method: 'DELETE' },
+      {
+        visitationMode: currentMode,
+        visitationModeUpdatedAt: getLocalVisitationModeUpdatedAt(),
+        assignments: list,
+        assignmentsUpdatedAt: nowTs,
+        specialVisitedMembers: specialVisitedNow,
+        deletedAssignmentIds: delIds
+      }
+    );
   },
 
   getRegistrantById(idOrCode: string): Registrant | undefined {
@@ -13073,23 +13723,20 @@ export const storageService = {
       list.unshift(normalizedQuiz);
     }
     safeStorage.setItem(KAHOOT_QUIZZES_STORAGE_KEY, JSON.stringify(list));
+    markKahootMutated();
 
-    // Sync to Central Server & SSE
-    fetch('/api/kahoot/quizzes', {
+    // Persist directly to Cloudflare Worker (/api/kahoot/quizzes + kahoot_bundle + realtime WS broadcast)
+    sendKahootWorkerRequest('/api/kahoot/quizzes', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ quiz: normalizedQuiz, quizzes: list })
-    }).catch(() => {});
-
-    // Sync to Cloudflare D1 & Owner System State
-    try {
-      safeCloudflareUpsert('kahoot_quizzes', normalizedQuiz).catch(() => {});
-      syncSystemStateToCloudflareOwner().catch(() => {});
-    } catch {}
+    });
+    syncKahootBundleToCloudflareNow();
     notifySyncListeners();
   },
 
   deleteKahootQuiz(id: string): boolean {
+    markKahootMutated();
     // 1. Mark as permanently deleted in deleted IDs set
     const deletedIds = this.getDeletedKahootQuizIds();
     deletedIds.add(id);
@@ -13107,10 +13754,7 @@ export const storageService = {
       if (sessions[pin]?.quizId === id || (sessions[pin]?.quizId && deletedIds.has(sessions[pin].quizId))) {
         delete sessions[pin];
         sessionsChanged = true;
-        fetch(`/api/kahoot/sessions/${encodeURIComponent(pin)}`, { method: 'DELETE' }).catch(() => {});
-        try {
-          safeCloudflareDelete('kahoot_sessions', pin).catch(() => {});
-        } catch {}
+        sendKahootWorkerRequest(`/api/kahoot/sessions/${encodeURIComponent(pin)}`, { method: 'DELETE' });
       }
     });
     if (sessionsChanged) {
@@ -13123,31 +13767,15 @@ export const storageService = {
       if (rawScores) {
         const parsedScores: KahootSoloScore[] = JSON.parse(rawScores);
         if (Array.isArray(parsedScores)) {
-          const removedScores = parsedScores.filter(s => !s || !s.quizId || s.quizId === id || deletedIds.has(s.quizId));
           const remainingScores = parsedScores.filter(s => s && s.quizId && s.quizId !== id && !deletedIds.has(s.quizId));
           safeStorage.setItem('kahoot_solo_scores', JSON.stringify(remainingScores));
-          removedScores.forEach(rs => {
-            if (rs && rs.id) {
-              safeCloudflareDelete('kahoot_solo_scores', rs.id).catch(() => {});
-            }
-          });
         }
       }
     } catch {}
 
-    // 5. Delete from Central Server
-    fetch(`/api/kahoot/quizzes/${encodeURIComponent(id)}`, { method: 'DELETE' }).catch(() => {});
-
-    // 6. Delete doc from Cloudflare D1 & record tombstone
-    try {
-      safeCloudflareDelete('kahoot_quizzes', id).catch(() => {});
-      safeCloudflareUpsert('deleted_records', {
-        id,
-        type: 'kahoot_quiz',
-        deletedAt: new Date().toISOString()
-      }).catch(() => {});
-      syncSystemStateToCloudflareOwner().catch(() => {});
-    } catch {}
+    // 5. Delete atomically from Cloudflare Worker + kahoot_bundle + realtime WS broadcast
+    sendKahootWorkerRequest(`/api/kahoot/quizzes/${encodeURIComponent(id)}`, { method: 'DELETE' });
+    syncKahootBundleToCloudflareNow();
 
     notifySyncListeners();
     return true;
@@ -13209,15 +13837,16 @@ export const storageService = {
 
     sessions[session.id] = mergedSession;
     safeStorage.setItem(KAHOOT_SESSIONS_STORAGE_KEY, JSON.stringify(sessions));
+    markKahootMutated();
     notifySyncListeners();
 
-    // Sync to Central Server & SSE
-    fetch('/api/kahoot/sessions', {
+    // Persist directly to Cloudflare Worker + kahoot_bundle + realtime WS broadcast
+    sendKahootWorkerRequest('/api/kahoot/sessions', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ session: mergedSession, replacePlayers })
     })
-      .then(r => r.json())
+      .then(r => (r && r.ok ? r.json() : null))
       .then(data => {
         if (data?.session && data.session.id) {
           const cur = this.getKahootSessions();
@@ -13230,23 +13859,34 @@ export const storageService = {
         }
       })
       .catch(() => {});
-
-    // Sync to Cloudflare D1
-    try {
-      safeCloudflareUpsert('kahoot_sessions', mergedSession).catch(() => {});
-      syncSystemStateToCloudflareOwner().catch(() => {});
-    } catch {}
+    syncKahootBundleToCloudflareNow();
   },
 
   async syncKahootLiveStateFast(): Promise<{ serverTime?: number }> {
     try {
-      const res = await fetch('/api/kahoot/live-state', {
-        headers: { 'Cache-Control': 'no-cache' }
+      const res = await fetch(getCloudflareApiUrl('/api/kahoot/live-state'), {
+        mode: 'cors',
+        cache: 'no-store'
       });
       if (!res.ok) return {};
       const data = await res.json();
       if (!data?.success) return {};
       let anyChanged = false;
+
+      if (Array.isArray(data.deletedQuizIds) && data.deletedQuizIds.length > 0) {
+        const delSet = this.getDeletedKahootQuizIds();
+        let delChanged = false;
+        data.deletedQuizIds.forEach((id: any) => {
+          if (id && !delSet.has(String(id))) {
+            delSet.add(String(id));
+            delChanged = true;
+          }
+        });
+        if (delChanged) {
+          safeStorage.setItem(DELETED_KAHOOT_QUIZZES_STORAGE_KEY, JSON.stringify(Array.from(delSet)));
+          anyChanged = true;
+        }
+      }
 
       if (data.sessions && typeof data.sessions === 'object') {
         const localSessions = this.getKahootSessions();
@@ -13479,13 +14119,14 @@ export const storageService = {
     filtered.push(updatedRecord);
     filtered.sort((a, b) => b.score - a.score);
     safeStorage.setItem('kahoot_solo_scores', JSON.stringify(filtered));
+    markKahootMutated();
 
-    fetch('/api/kahoot/solo-scores', {
+    sendKahootWorkerRequest('/api/kahoot/solo-scores', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ record: updatedRecord })
     })
-      .then(r => r.json())
+      .then(r => (r && r.ok ? r.json() : null))
       .then(data => {
         if (Array.isArray(data?.soloScores)) {
           safeStorage.setItem('kahoot_solo_scores', JSON.stringify(data.soloScores));
@@ -13494,13 +14135,7 @@ export const storageService = {
       })
       .catch(() => {});
 
-    // Persist to Cloudflare D1
-    try {
-      await safeCloudflareUpsert('kahoot_solo_scores', updatedRecord);
-      syncSystemStateToCloudflareOwner().catch(() => {});
-    } catch (e) {
-      console.warn('Solo score save notice:', e);
-    }
+    syncKahootBundleToCloudflareNow();
     notifySyncListeners();
   },
 
@@ -13520,11 +14155,9 @@ export const storageService = {
     if (sessions[cleanPin]) {
       delete sessions[cleanPin];
       safeStorage.setItem(KAHOOT_SESSIONS_STORAGE_KEY, JSON.stringify(sessions));
-      fetch(`/api/kahoot/sessions/${encodeURIComponent(cleanPin)}`, { method: 'DELETE' }).catch(() => {});
-      try {
-        safeCloudflareDelete('kahoot_sessions', cleanPin).catch(() => {});
-        syncSystemStateToCloudflareOwner().catch(() => {});
-      } catch {}
+      markKahootMutated();
+      sendKahootWorkerRequest(`/api/kahoot/sessions/${encodeURIComponent(cleanPin)}`, { method: 'DELETE' });
+      syncKahootBundleToCloudflareNow();
       notifySyncListeners();
     }
   },
@@ -13591,14 +14224,14 @@ export const storageService = {
       list.unshift(updatedItem);
     }
     safeStorage.setItem(KAHOOT_QUESTION_BANK_STORAGE_KEY, JSON.stringify(list));
+    markKahootMutated();
 
-    fetch('/api/kahoot/question-bank', {
+    sendKahootWorkerRequest('/api/kahoot/question-bank', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ item: updatedItem, items: list })
-    }).catch(() => {});
-
-    syncSystemStateToCloudflareOwner().catch(() => {});
+    });
+    syncKahootBundleToCloudflareNow();
     notifySyncListeners();
     return list;
   },
@@ -13606,9 +14239,10 @@ export const storageService = {
   deleteKahootQuestionBankItem(id: string): KahootQuestionBankItem[] {
     const list = this.getKahootQuestionBank().filter(b => b.id !== id);
     safeStorage.setItem(KAHOOT_QUESTION_BANK_STORAGE_KEY, JSON.stringify(list));
+    markKahootMutated();
 
-    fetch(`/api/kahoot/question-bank/${encodeURIComponent(id)}`, { method: 'DELETE' }).catch(() => {});
-    syncSystemStateToCloudflareOwner().catch(() => {});
+    sendKahootWorkerRequest(`/api/kahoot/question-bank/${encodeURIComponent(id)}`, { method: 'DELETE' });
+    syncKahootBundleToCloudflareNow();
     notifySyncListeners();
     return list;
   },
@@ -13825,12 +14459,12 @@ export const storageService = {
     safeStorage.setItem(KAHOOT_SESSIONS_STORAGE_KEY, JSON.stringify(allSessions));
     notifySyncListeners();
 
-    fetch(`/api/kahoot/sessions/${encodeURIComponent(cleanPin)}/join`, {
+    sendKahootWorkerRequest(`/api/kahoot/sessions/${encodeURIComponent(cleanPin)}/join`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ player: session.players[player.id], teamId })
     })
-      .then(r => r.json())
+      .then(r => (r && r.ok ? r.json() : null))
       .then(data => {
         if (data?.session && data.session.id) {
           const cur = this.getKahootSessions();
@@ -14089,12 +14723,13 @@ export const storageService = {
     safeStorage.setItem(KAHOOT_SESSIONS_STORAGE_KEY, JSON.stringify(allSessions));
     notifySyncListeners();
 
-    fetch(`/api/kahoot/sessions/${encodeURIComponent(session.id)}/answer`, {
+    sendKahootWorkerRequest(`/api/kahoot/sessions/${encodeURIComponent(session.id)}/answer`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         playerId,
         playerName: player.name,
+        player,
         questionId,
         answer,
         answerLabel,
@@ -14104,7 +14739,7 @@ export const storageService = {
         isOpinion: false
       })
     })
-      .then(r => r.json())
+      .then(r => (r && r.ok ? r.json() : null))
       .then(data => {
         if (data?.session && data.session.id) {
           const cur = this.getKahootSessions();
@@ -14160,7 +14795,7 @@ export const storageService = {
     safeStorage.setItem(KAHOOT_SESSIONS_STORAGE_KEY, JSON.stringify(allSessions));
     notifySyncListeners();
 
-    fetch(`/api/kahoot/sessions/${encodeURIComponent(session.id)}/answer`, {
+    sendKahootWorkerRequest(`/api/kahoot/sessions/${encodeURIComponent(session.id)}/answer`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -14174,7 +14809,7 @@ export const storageService = {
         isOpinion: true
       })
     })
-      .then(r => r.json())
+      .then(r => (r && r.ok ? r.json() : null))
       .then(data => {
         if (data?.session && data.session.id) {
           const cur = this.getKahootSessions();
@@ -14202,11 +14837,11 @@ export const storageService = {
     if (!session || !session.players[playerId]) return;
     delete session.players[playerId];
     this.saveKahootSession(session, true);
-    fetch(`/api/kahoot/sessions/${encodeURIComponent(cleanPin)}/kick`, {
+    sendKahootWorkerRequest(`/api/kahoot/sessions/${encodeURIComponent(cleanPin)}/kick`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ playerId })
-    }).catch(() => {});
+    });
   },
 
   updateSessionSettings(pin: string, updates: Partial<KahootLiveSession>): void {

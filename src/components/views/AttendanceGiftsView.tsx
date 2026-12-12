@@ -68,10 +68,9 @@ export const AttendanceGiftsView: React.FC<AttendanceGiftsViewProps> = ({
   React.useEffect(() => {
     const unsub = storageService.subscribe(() => {
       setDeliveredMap(storageService.getDeliveredGifts());
-      onRefresh();
     });
     return unsub;
-  }, [onRefresh]);
+  }, []);
 
   const handleToggleDelivery = (registrantId: string) => {
     const isNowDelivered = storageService.toggleGiftDelivered(monthKey, registrantId);

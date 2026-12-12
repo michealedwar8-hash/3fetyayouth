@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef, useMemo } from 'react';
 import { Registrant, SpecialAssignment, SpecialVisitedRecord, UserRole, VisitationNote } from '../../types';
 import { 
   storageService, 
@@ -13,7 +13,7 @@ import {
   isPollingFrozen,
   buildSpecialAssignmentUrl
 } from '../../services/storageService';
-import { getBaseMemberId } from '../../cloudflareDb';
+import { getBaseMemberId, isCloudflareRealtimeConnected } from '../../cloudflareDb';
 import { WhatsAppSelectorModal } from '../WhatsAppSelectorModal';
 import { 
   Phone, 
@@ -96,13 +96,14 @@ export const VisitationView: React.FC<VisitationViewProps> = ({
   const handleSelectCommunityMode = (mode: 'general' | 'special') => {
     if (!isOwnerOrManager) return;
     // 1. Immediate UI update
+    lastSyncedModeRef.current = mode;
     setCommunityVisitationMode(mode);
     setActiveTab(mode);
     if (mode === 'general') {
+      lastSyncedAsgnSigRef.current = '[]';
       setSpecialAssignments([]);
-      safeStorage.setItem(ASSIGNMENTS_STORAGE_KEY, JSON.stringify([]));
     }
-    // 2. Central mode persist & broadcast
+    // 2. Central mode persist & broadcast (atomically updates storage + Cloudflare D1 + WS)
     storageService.setActiveVisitationMode(mode);
     onRefresh();
   };
@@ -242,65 +243,105 @@ export const VisitationView: React.FC<VisitationViewProps> = ({
       .sort((a, b) => (a.fullName || '').localeCompare(b.fullName || '', 'ar'));
   }, [registrants, specialAssignments, specialVisitedMap]);
 
-  // Sync state on storage updates and fast cross-device polling (2 seconds)
+  const onRefreshRef = useRef(onRefresh);
+  useEffect(() => {
+    onRefreshRef.current = onRefresh;
+  }, [onRefresh]);
+
+  const lastSyncedAsgnSigRef = useRef<string>(JSON.stringify(specialAssignments));
+  const lastSyncedVisitedSigRef = useRef<string>(JSON.stringify(specialVisitedMap));
+  const lastSyncedNotesSigRef = useRef<string>(JSON.stringify(visitationNotes));
+  const lastSyncedModeRef = useRef<'general' | 'special'>(communityVisitationMode);
+
+  // Sync state from localStorage ONLY when serialized snapshot actually changes (zero flicker / zero redundant renders)
+  const syncLocalVisitationStateIfChanged = (allowTabAutoSwitch = false) => {
+    const nextAssignments = storageService.getSpecialAssignments();
+    const asgnSig = JSON.stringify(nextAssignments);
+    if (asgnSig !== lastSyncedAsgnSigRef.current) {
+      lastSyncedAsgnSigRef.current = asgnSig;
+      setSpecialAssignments(nextAssignments);
+    }
+
+    const nextVisited = storageService.getSpecialVisitedMembers();
+    const visitedSig = JSON.stringify(nextVisited);
+    if (visitedSig !== lastSyncedVisitedSigRef.current) {
+      lastSyncedVisitedSigRef.current = visitedSig;
+      setSpecialVisitedMap(nextVisited);
+    }
+
+    const nextNotes = storageService.getVisitationNotes();
+    const notesSig = JSON.stringify(nextNotes);
+    if (notesSig !== lastSyncedNotesSigRef.current) {
+      lastSyncedNotesSigRef.current = notesSig;
+      setVisitationNotes(nextNotes);
+    }
+
+    const nextMode = storageService.getActiveVisitationMode();
+    if (nextMode !== lastSyncedModeRef.current) {
+      lastSyncedModeRef.current = nextMode;
+      setCommunityVisitationMode(nextMode);
+      if (allowTabAutoSwitch && !isOwnerOrManager) {
+        setActiveTab(prev => (prev === 'notes_log' && isResponsibleLeader ? 'notes_log' : nextMode));
+      }
+    }
+  };
+
+  // Realtime storage subscription + lightweight (~2KB) adaptive cloud fallback polling (NO heavy 2s full-DB fetch)
   useEffect(() => {
     const unsub = storageService.subscribe(() => {
-      const newMode = storageService.getActiveVisitationMode();
-      setSpecialAssignments(storageService.getSpecialAssignments());
-      setSpecialVisitedMap(storageService.getSpecialVisitedMembers());
-      setVisitationNotes(storageService.getVisitationNotes());
-      setCommunityVisitationMode(newMode);
-      setActiveTab(prev => (prev === 'notes_log' && isResponsibleLeader ? 'notes_log' : newMode));
+      syncLocalVisitationStateIfChanged(true);
     });
 
-    // Immediate pull on mount so servant phones show newly created assignments without waiting
-    storageService.fetchLatestServerData(true)
-      .then((res: { hasLocalChanges?: boolean }) => {
-        if (!isVisitationModeLocked()) {
-          const latestMode = storageService.getActiveVisitationMode();
-          setCommunityVisitationMode(latestMode);
-          setActiveTab(prev => (prev === 'notes_log' && isResponsibleLeader ? 'notes_log' : latestMode));
-        }
+    // Immediate lightweight (~2KB) pull on mount to pick up latest special assignments without downloading the entire DB
+    storageService.fetchLiveSpecialAssignmentsFromCloud(false)
+      .then((res: { changed?: boolean }) => {
         if (!isAssignmentsLocked()) {
-          setSpecialAssignments(storageService.getSpecialAssignments());
-          setSpecialVisitedMap(storageService.getSpecialVisitedMembers());
+          syncLocalVisitationStateIfChanged(false);
         }
-        setVisitationNotes(storageService.getVisitationNotes());
-        if (res.hasLocalChanges) onRefresh();
+        if (res.changed) {
+          onRefreshRef.current();
+        }
       })
       .catch(() => {});
 
-    // Fast 2s background polling using mutation-locked fetchLatestServerData (reconciles both Cloudflare D1 & Central Server)
-    const liveSyncInterval = setInterval(async () => {
-      if (isPollingFrozen()) return;
-      try {
-        const res = await storageService.fetchLatestServerData();
-        if (!isVisitationModeLocked()) {
-          const latestMode = storageService.getActiveVisitationMode();
-          setCommunityVisitationMode(latestMode);
-          setActiveTab(prev => (prev === 'notes_log' && isResponsibleLeader ? 'notes_log' : latestMode));
+    // Calm adaptive fallback timer: 12s when WebSocket live, 5s when WS disconnected; paused when tab is hidden
+    let timerId: ReturnType<typeof setTimeout> | null = null;
+    let disposed = false;
+    const scheduleNextPoll = () => {
+      if (disposed) return;
+      const delayMs = isCloudflareRealtimeConnected() ? 12000 : 5000;
+      timerId = setTimeout(async () => {
+        if (disposed) return;
+        if (
+          !isPollingFrozen() &&
+          !isAssignmentsLocked() &&
+          (typeof document === 'undefined' || !document.hidden)
+        ) {
+          try {
+            const res = await storageService.fetchLiveSpecialAssignmentsFromCloud(false);
+            if (!disposed && !isAssignmentsLocked()) {
+              syncLocalVisitationStateIfChanged(false);
+              if (res.changed) onRefreshRef.current();
+            }
+          } catch {}
         }
-        if (!isAssignmentsLocked()) {
-          setSpecialAssignments(storageService.getSpecialAssignments());
-          setSpecialVisitedMap(storageService.getSpecialVisitedMembers());
-        }
-        setVisitationNotes(storageService.getVisitationNotes());
-        if (res.hasLocalChanges) {
-          onRefresh();
-        }
-      } catch {}
-    }, 2000);
+        scheduleNextPoll();
+      }, delayMs);
+    };
+    scheduleNextPoll();
 
     return () => {
+      disposed = true;
       unsub();
-      clearInterval(liveSyncInterval);
+      if (timerId) clearTimeout(timerId);
     };
-  }, [isOwnerOrManager, isResponsibleLeader, onRefresh]);
+  }, [isOwnerOrManager, isResponsibleLeader]);
 
-  // Sync assignments and reconcile optimistic visited state when registrants change
+  // Reconcile optimistic visited state when registrants change (without wiping/flickering specialAssignments)
   useEffect(() => {
-    setSpecialAssignments(storageService.getSpecialAssignments());
-    setSpecialVisitedMap(storageService.getSpecialVisitedMembers());
+    if (!isAssignmentsLocked()) {
+      syncLocalVisitationStateIfChanged(false);
+    }
     setOptimisticGeneralVisited(prev => {
       let changed = false;
       const next = { ...prev };
@@ -315,49 +356,60 @@ export const VisitationView: React.FC<VisitationViewProps> = ({
     });
   }, [registrants]);
 
-  const servantsList = registrants.filter(r => r.role === 'servant' || r.role === 'service_secretary' || r.role === 'meeting_secretary' || r.role === 'priest' || r.role === 'community_owner' || r.role === 'community_manager');
+  const servantsList = useMemo(
+    () => registrants.filter(r => r.role === 'servant' || r.role === 'service_secretary' || r.role === 'meeting_secretary' || r.role === 'priest' || r.role === 'community_owner' || r.role === 'community_manager'),
+    [registrants]
+  );
+
+  // O(1) lookup map for visitation notes count per member (eliminates repeated O(N*M) filter calls inside render loops)
+  const notesCountByMemberId = useMemo(() => {
+    const map = new Map<string, number>();
+    for (let i = 0; i < visitationNotes.length; i++) {
+      const mid = visitationNotes[i]?.memberId;
+      if (mid) map.set(mid, (map.get(mid) || 0) + 1);
+    }
+    return map;
+  }, [visitationNotes]);
 
   // Filter General Visitation list - STRICTLY makhdomeen only (never servants or leaders)
-  const generalList = registrants.filter((member) => {
-    // Only regular youths/makhdomeen are being visited (exclude servants, secretaries, managers, owner)
-    if (member.role !== 'member' || NON_MEMBER_ROLES.has(member.role)) return false;
-    if (member.status === 'cancelled' || member.status === 'blocked') return false;
-
-    // Gender matching rule: servants and default service_secretaries see ONLY makhdomeen of their own gender unless Community Owner enabled all-genders mode
-    if (isGenderRestrictedUser) {
-      if ((member.gender || 'male') !== currentServantGender) return false;
-    } else if (genderFilter === 'servant_matched') {
-      if (member.gender !== currentServantGender) return false;
-    } else if (genderFilter === 'male') {
-      if (member.gender !== 'male') return false;
-    } else if (genderFilter === 'female') {
-      if (member.gender !== 'female') return false;
-    }
-
-    // Visited status filter (with optimistic check)
-    const isVisited = optimisticGeneralVisited[member.id] !== undefined
-      ? optimisticGeneralVisited[member.id].isVisited
-      : Boolean(member.isVisitedGeneral);
-
-    if (visitedFilter === 'unvisited' && isVisited) return false;
-    if (visitedFilter === 'visited' && !isVisited) return false;
-
-    // Search
+  const generalList = useMemo(() => {
     const q = searchQuery.toLowerCase().trim();
-    if (q && !(member.fullName || '').toLowerCase().includes(q) && !(member.phone || '').includes(q) && !(member.uniqueCode || '').toLowerCase().includes(q)) return false;
+    return registrants.filter((member) => {
+      if (member.role !== 'member' || NON_MEMBER_ROLES.has(member.role)) return false;
+      if (member.status === 'cancelled' || member.status === 'blocked') return false;
 
-    return true;
-  }).sort((a, b) => {
-    const aOpt = optimisticGeneralVisited[a.id];
-    const bOpt = optimisticGeneralVisited[b.id];
-    const aVisited = aOpt !== undefined ? aOpt.isVisited : Boolean(a.isVisitedGeneral);
-    const bVisited = bOpt !== undefined ? bOpt.isVisited : Boolean(b.isVisitedGeneral);
+      if (isGenderRestrictedUser) {
+        if ((member.gender || 'male') !== currentServantGender) return false;
+      } else if (genderFilter === 'servant_matched') {
+        if (member.gender !== currentServantGender) return false;
+      } else if (genderFilter === 'male') {
+        if (member.gender !== 'male') return false;
+      } else if (genderFilter === 'female') {
+        if (member.gender !== 'female') return false;
+      }
 
-    if (aVisited !== bVisited) {
-      return aVisited ? 1 : -1; // Unvisited at the top (false), visited at the bottom (true)
-    }
-    return (a.fullName || '').localeCompare(b.fullName || '', 'ar');
-  });
+      const isVisited = optimisticGeneralVisited[member.id] !== undefined
+        ? optimisticGeneralVisited[member.id].isVisited
+        : Boolean(member.isVisitedGeneral);
+
+      if (visitedFilter === 'unvisited' && isVisited) return false;
+      if (visitedFilter === 'visited' && !isVisited) return false;
+
+      if (q && !(member.fullName || '').toLowerCase().includes(q) && !(member.phone || '').includes(q) && !(member.uniqueCode || '').toLowerCase().includes(q)) return false;
+
+      return true;
+    }).sort((a, b) => {
+      const aOpt = optimisticGeneralVisited[a.id];
+      const bOpt = optimisticGeneralVisited[b.id];
+      const aVisited = aOpt !== undefined ? aOpt.isVisited : Boolean(a.isVisitedGeneral);
+      const bVisited = bOpt !== undefined ? bOpt.isVisited : Boolean(b.isVisitedGeneral);
+
+      if (aVisited !== bVisited) {
+        return aVisited ? 1 : -1;
+      }
+      return (a.fullName || '').localeCompare(b.fullName || '', 'ar');
+    });
+  }, [registrants, isGenderRestrictedUser, currentServantGender, genderFilter, optimisticGeneralVisited, visitedFilter, searchQuery]);
 
   // Toggle general visitation with instant optimistic zero-delay update (no hanging/freezing)
   const handleToggleGeneralVisit = (memberId: string) => {
@@ -489,13 +541,15 @@ export const VisitationView: React.FC<VisitationViewProps> = ({
       assignmentSelectionMode === 'manual' ? manualSelectedIds : undefined
     );
 
-    // Explicitly guarantee Special mode and new assignment are immediately set and visible in UI
-    storageService.setActiveVisitationMode('special');
+    // createSpecialAssignment already atomically sets visitationMode='special' and syncs to D1 + WS
+    lastSyncedModeRef.current = 'special';
     setCommunityVisitationMode('special');
     setActiveTab('special');
     setSpecialAssignments(prev => {
       const filtered = prev.filter(a => a.id !== newAsgn.id);
-      return [newAsgn, ...filtered];
+      const next = [newAsgn, ...filtered];
+      lastSyncedAsgnSigRef.current = JSON.stringify(next);
+      return next;
     });
 
     setShowNewAssignmentModal(false);
@@ -996,9 +1050,9 @@ export const VisitationView: React.FC<VisitationViewProps> = ({
                         >
                           <FileText className="w-3.5 h-3.5 text-purple-600" />
                           <span>ملاحظات الحالة</span>
-                          {visitationNotes.filter(n => n.memberId === youth.id).length > 0 && (
+                          {(notesCountByMemberId.get(youth.id) || 0) > 0 && (
                             <span className="bg-purple-600 text-white font-mono text-[10px] px-1.5 py-0.2 rounded-full font-bold">
-                              {visitationNotes.filter(n => n.memberId === youth.id).length}
+                              {notesCountByMemberId.get(youth.id)}
                             </span>
                           )}
                         </button>
@@ -1530,9 +1584,9 @@ export const VisitationView: React.FC<VisitationViewProps> = ({
                                     >
                                       <FileText className="w-3.5 h-3.5 text-purple-700" />
                                       <span className="hidden md:inline">ملاحظات 🔒</span>
-                                      {visitationNotes.filter(n => n.memberId === youth.id).length > 0 && (
+                                      {(notesCountByMemberId.get(youth.id) || 0) > 0 && (
                                         <span className="bg-purple-600 text-white font-mono text-[10px] px-1.5 py-0.2 rounded-full font-bold">
-                                          {visitationNotes.filter(n => n.memberId === youth.id).length}
+                                          {notesCountByMemberId.get(youth.id)}
                                         </span>
                                       )}
                                     </button>

@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useLayoutEffect, useRef, useCallback } from 'react';
 import { storageService, isSiteTextsMutationLocked } from '../services/storageService';
+import { getCloudflareApiUrl } from '../cloudflareDb';
 import { Edit3, Trash2, RotateCcw, Check, X, ListFilter, Sparkles, Eye, LayoutDashboard, LogIn, UserPlus } from 'lucide-react';
 
 interface OwnerTextEditorProps {
@@ -188,7 +189,7 @@ export const OwnerTextEditor: React.FC<OwnerTextEditorProps> = ({
   // Fetch initial server overrides once on mount while giving 100% priority to saved local overrides
   useEffect(() => {
     if (!isSiteTextsMutationLocked()) {
-      fetch('/api/site-texts')
+      fetch(getCloudflareApiUrl('/api/site-texts'), { mode: 'cors', cache: 'no-store' })
         .then(res => (res.ok ? res.json() : null))
         .then(data => {
           if (!isSiteTextsMutationLocked() && data && data.success && data.siteTextOverrides && typeof data.siteTextOverrides === 'object') {

@@ -19,6 +19,7 @@ import {
   PAYMENT_METHOD_LABELS,
   PENDING_EVENT_REGISTRATION_KEY,
 } from '../services/eventsService';
+import { storageService } from '../services/storageService';
 import {
   Tent,
   Calendar,
@@ -93,8 +94,15 @@ export const PublicEventRegistration: React.FC<PublicEventRegistrationProps> = (
       }
     };
     refreshEvent();
+    if (!getEventById(eventId)) {
+      storageService.fetchLatestServerData(true).then(() => refreshEvent()).catch(() => {});
+    }
+    const unsubStorage = storageService.subscribe(refreshEvent);
     window.addEventListener('storage_updated', refreshEvent);
-    return () => window.removeEventListener('storage_updated', refreshEvent);
+    return () => {
+      unsubStorage();
+      window.removeEventListener('storage_updated', refreshEvent);
+    };
   }, [eventId]);
 
   useEffect(() => {

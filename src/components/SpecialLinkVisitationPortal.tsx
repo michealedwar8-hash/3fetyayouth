@@ -7,7 +7,8 @@ import {
 import {
   CLOUDFLARE_WORKER_URL,
   isSameOriginCloudflareWorkerHost,
-  getBaseMemberId
+  getBaseMemberId,
+  isCloudflareRealtimeConnected
 } from '../cloudflareDb';
 import { WhatsAppSelectorModal } from './WhatsAppSelectorModal';
 import {
@@ -167,37 +168,66 @@ export const SpecialLinkVisitationPortal: React.FC<SpecialLinkVisitationPortalPr
     }
   }, [token, applyPayload, triggerRevoked]);
 
+  const isFetchingLinkRef = useRef<boolean>(false);
+  const lastLinkFetchAtRef = useRef<number>(0);
+
+  const safeFetchSpecialLink = useCallback(async (isManualRefresh = false) => {
+    if (isFetchingLinkRef.current) return;
+    isFetchingLinkRef.current = true;
+    lastLinkFetchAtRef.current = Date.now();
+    try {
+      await fetchSpecialLinkData(isManualRefresh);
+    } finally {
+      isFetchingLinkRef.current = false;
+    }
+  }, [fetchSpecialLinkData]);
+
   useEffect(() => {
     hasLoadedSuccessRef.current = false;
     apiBaseRef.current = '';
     setIsLoading(true);
-    fetchSpecialLinkData(false);
+    safeFetchSpecialLink(false);
 
-    const pollTimer = setInterval(() => {
-      if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
-      fetchSpecialLinkData(false);
-    }, 3500);
+    let disposed = false;
+    let pollTimer: ReturnType<typeof setTimeout> | null = null;
+    const scheduleNext = () => {
+      if (disposed) return;
+      const delayMs = isCloudflareRealtimeConnected() ? 10000 : 5000;
+      pollTimer = setTimeout(() => {
+        if (disposed) return;
+        if (typeof document === 'undefined' || document.visibilityState === 'visible') {
+          safeFetchSpecialLink(false);
+        }
+        scheduleNext();
+      }, delayMs);
+    };
+    scheduleNext();
 
     const handleWake = () => {
       if (typeof document === 'undefined' || document.visibilityState === 'visible') {
-        fetchSpecialLinkData(false);
+        if (Date.now() - lastLinkFetchAtRef.current >= 1500) {
+          safeFetchSpecialLink(false);
+        }
       }
     };
 
     const unsubStorage = storageService.subscribe(() => {
-      fetchSpecialLinkData(false);
+      if (Date.now() - lastLinkFetchAtRef.current >= 1800) {
+        safeFetchSpecialLink(false);
+      }
     });
 
     window.addEventListener('focus', handleWake);
     document.addEventListener('visibilitychange', handleWake);
 
     return () => {
-      clearInterval(pollTimer);
+      disposed = true;
+      if (pollTimer) clearTimeout(pollTimer);
       unsubStorage();
       window.removeEventListener('focus', handleWake);
       document.removeEventListener('visibilitychange', handleWake);
     };
-  }, [fetchSpecialLinkData]);
+  }, [safeFetchSpecialLink]);
 
   const showTempToast = (msg: string) => {
     setActionErrorToast(msg);

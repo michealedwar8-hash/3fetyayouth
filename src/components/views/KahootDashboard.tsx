@@ -19,6 +19,7 @@ import {
   KahootSoloScore
 } from '../../types';
 import { storageService, normalizeArabicNameForComparison, compressImageToFitStorage } from '../../services/storageService';
+import { isCloudflareRealtimeConnected } from '../../cloudflareDb';
 import { 
   Play, 
   Plus, 
@@ -569,19 +570,35 @@ export const KahootDashboard: React.FC<KahootDashboardProps> = ({
     }
   };
 
+  const hasActiveSessionRef = useRef(false);
+  useEffect(() => {
+    hasActiveSessionRef.current = Boolean(activeSession);
+  }, [activeSession]);
+
   useEffect(() => {
     refreshQuizzes();
     const unsubLocal = storageService.subscribe(refreshQuizzes);
-    const unsubServer = storageService.onDataSynced(refreshQuizzes);
+
+    // Only poll ultra-fast Kahoot live state when a live session is actually active and tab is visible
     const ultraFastLiveInterval = setInterval(() => {
+      if (typeof document !== 'undefined' && document.hidden) return;
+      if (!hasActiveSessionRef.current) return;
       storageService.syncKahootLiveStateFast().catch(() => {});
-    }, 650);
+    }, 1000);
+
+    // Adaptive full backup sync (15s when WS live, 6s when disconnected; paused when hidden)
+    let lastBackupAt = Date.now();
     const fastSyncInterval = setInterval(() => {
-      storageService.fetchLatestServerData().catch(() => {});
-    }, 2500);
+      if (typeof document !== 'undefined' && document.hidden) return;
+      const now = Date.now();
+      const targetGap = isCloudflareRealtimeConnected() ? 15000 : 6000;
+      if (now - lastBackupAt < targetGap) return;
+      lastBackupAt = now;
+      storageService.fetchLatestServerData(false).catch(() => {});
+    }, 5000);
+
     return () => {
       unsubLocal();
-      unsubServer();
       clearInterval(ultraFastLiveInterval);
       clearInterval(fastSyncInterval);
     };
@@ -625,11 +642,12 @@ export const KahootDashboard: React.FC<KahootDashboardProps> = ({
     }
   }, [isSeniorAdmin, activeSession?.id, activeSession?.quizId, activeSession?.status, activeViewMode, soloQuiz?.id]);
 
-  // Live clock tick every 5 seconds to evaluate quiz schedule opening & automatic expiry/hiding in real time
+  // Live clock tick every 15 seconds (paused when tab is hidden) to evaluate quiz schedule opening & automatic expiry
   useEffect(() => {
     const timer = setInterval(() => {
+      if (typeof document !== 'undefined' && document.hidden) return;
       setNowTick(Date.now());
-    }, 5000);
+    }, 15000);
     return () => clearInterval(timer);
   }, []);
 
@@ -1450,7 +1468,7 @@ export const KahootDashboard: React.FC<KahootDashboardProps> = ({
   const handleActivateSelfPacedMode = (quiz: KahootQuiz, alsoPlayNow: boolean = false) => {
     // End any active live session for this quiz so members switch immediately to Self-Paced without page refresh
     const sessions = storageService.getKahootSessions();
-    Object.values(sessions).forEach(s => {
+    (Object.values(sessions) as KahootLiveSession[]).forEach(s => {
       if (s && s.quizId === quiz.id && s.status !== 'finished') {
         storageService.endKahootSession(s.id);
       }
@@ -9354,8 +9372,8 @@ export const KahootDashboard: React.FC<KahootDashboardProps> = ({
         const answeredQs = qStats.filter(q => q.rate !== null);
         const hardestQ = answeredQs.length > 0 ? [...answeredQs].sort((a, b) => (a.rate || 0) - (b.rate || 0))[0] : null;
         const easiestQ = answeredQs.length > 0 ? [...answeredQs].sort((a, b) => (b.rate || 0) - (a.rate || 0))[0] : null;
-        const livePlayersList = linkedLiveSession
-          ? Object.values(linkedLiveSession.players).sort((a, b) => b.score - a.score)
+        const livePlayersList: KahootPlayer[] = linkedLiveSession
+          ? (Object.values(linkedLiveSession.players || {}) as KahootPlayer[]).sort((a, b) => b.score - a.score)
           : [];
 
         const handleQuickUpdateSoloSetting = (patch: Partial<KahootQuizSettings>) => {

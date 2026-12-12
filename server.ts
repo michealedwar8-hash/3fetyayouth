@@ -1771,6 +1771,8 @@ app.get('/api/data', (_req, res) => {
     visitationModeUpdatedAt: db.visitationModeUpdatedAt || 0,
     fridayStamps: db.fridayStamps || {},
     assignments: db.assignments || [],
+    assignmentsUpdatedAt: (db as any).assignmentsUpdatedAt || 0,
+    deletedAssignmentIds: Array.isArray((db as any).deletedAssignmentIds) ? (db as any).deletedAssignmentIds : [],
     specialVisitedMembers: db.specialVisitedMembers || {},
     visitationNotes: activeVisitationNotes,
     deletedVisitationNoteIds: db.deletedVisitationNoteIds || [],
@@ -3517,7 +3519,8 @@ app.post('/api/visitation-mode', (req, res) => {
     // When switching to General Visitation: cancel and wipe all special assignments immediately
     if (mode === 'general') {
       db.assignments = [];
-      broadcastServerEvent('ASSIGNMENTS_UPDATED', { assignments: [] });
+      (db as any).assignmentsUpdatedAt = incTs;
+      broadcastServerEvent('ASSIGNMENTS_UPDATED', { assignments: [], updatedAt: incTs, mode: 'general', modeUpdatedAt: incTs });
     }
 
     saveDatabase(db);
@@ -4194,20 +4197,53 @@ app.post('/api/announcements/:id/react', async (req, res) => {
 // ==========================================
 app.get('/api/assignments', (_req, res) => {
   const db = ensureDatabase();
-  res.json({ success: true, assignments: db.assignments || [], mode: db.visitationMode || 'general' });
+  const delIds: string[] = Array.isArray((db as any).deletedAssignmentIds) ? (db as any).deletedAssignmentIds : [];
+  const delSet = new Set(delIds);
+  const activeAssignments = (db.assignments || []).filter((a: any) => a && a.id && !delSet.has(String(a.id)));
+  res.json({
+    success: true,
+    assignments: activeAssignments,
+    specialVisitedMembers: db.specialVisitedMembers || {},
+    deletedAssignmentIds: delIds,
+    mode: db.visitationMode || 'general',
+    updatedAt: Number((db as any).assignmentsUpdatedAt || 0),
+    modeUpdatedAt: Number(db.visitationModeUpdatedAt || 0)
+  });
 });
 
 app.post('/api/assignments', (req, res) => {
   try {
-    const { assignments, mode } = req.body;
+    const { assignments, mode, updatedAt, deletedAssignmentIds } = req.body;
     const newAssignment = req.body.newAssignment || (req.body && req.body.id && Array.isArray(req.body.memberIds) ? req.body : undefined);
     const db = ensureDatabase();
     if (!Array.isArray(db.assignments)) db.assignments = [];
+    const curAsgnTs = Number((db as any).assignmentsUpdatedAt || 0);
+    const incTs = Number(updatedAt || Date.now());
+
+    // Reject stale out-of-order overwrites
+    if (!newAssignment && incTs > 0 && incTs < curAsgnTs) {
+      return res.json({
+        success: true,
+        staleRejected: true,
+        count: db.assignments.length,
+        assignments: db.assignments,
+        deletedAssignmentIds: (db as any).deletedAssignmentIds || [],
+        mode: db.visitationMode || 'general',
+        updatedAt: curAsgnTs,
+        modeUpdatedAt: Number(db.visitationModeUpdatedAt || 0)
+      });
+    }
+
+    const delSet = new Set<string>(Array.isArray((db as any).deletedAssignmentIds) ? (db as any).deletedAssignmentIds.map(String) : []);
+    if (Array.isArray(deletedAssignmentIds)) {
+      deletedAssignmentIds.forEach((did: any) => did && delSet.add(String(did)));
+    }
 
     // Explicit mode transition if requested
     if (mode === 'general' || mode === 'special') {
       db.visitationMode = mode;
-      if (mode === 'general') {
+      db.visitationModeUpdatedAt = Math.max(Number(db.visitationModeUpdatedAt || 0), incTs);
+      if (mode === 'general' && !newAssignment) {
         db.assignments = [];
       }
     }
@@ -4215,25 +4251,29 @@ app.post('/api/assignments', (req, res) => {
     // Creating a new special assignment explicitly promotes to special mode
     if (newAssignment && newAssignment.id) {
       db.visitationMode = 'special';
+      db.visitationModeUpdatedAt = Math.max(Number(db.visitationModeUpdatedAt || 0), incTs);
+      delSet.delete(String(newAssignment.id));
     }
+    (db as any).deletedAssignmentIds = Array.from(delSet);
 
     // In General Visitation mode: wipe and reject background stale assignment restoration
     if (db.visitationMode === 'general' && !newAssignment) {
       db.assignments = [];
+      (db as any).assignmentsUpdatedAt = Math.max(curAsgnTs, incTs);
       saveDatabase(db);
       persistSystemStateToSupabase(db).catch(() => {});
-      return res.json({ success: true, count: 0, assignments: [], mode: 'general' });
+      return res.json({ success: true, count: 0, assignments: [], mode: 'general', updatedAt: (db as any).assignmentsUpdatedAt, modeUpdatedAt: db.visitationModeUpdatedAt });
     }
 
     if (Array.isArray(assignments)) {
-      if (assignments.length === 0) {
+      if (assignments.length === 0 && !newAssignment) {
         db.assignments = [];
       } else if (req.body.replaceAll === true) {
-        db.assignments = assignments.filter((a: any) => a && a.id);
+        db.assignments = assignments.filter((a: any) => a && a.id && !delSet.has(String(a.id)));
       } else {
-        const existingMap = new Map((db.assignments || []).map((a: any) => [a.id, a]));
+        const existingMap = new Map((db.assignments || []).filter((a: any) => a && a.id && !delSet.has(String(a.id))).map((a: any) => [a.id, a]));
         assignments.forEach((a: any) => {
-          if (a && a.id) {
+          if (a && a.id && !delSet.has(String(a.id))) {
             existingMap.set(a.id, { ...(existingMap.get(a.id) || {}), ...a });
           }
         });
@@ -4247,11 +4287,27 @@ app.post('/api/assignments', (req, res) => {
       else db.assignments.unshift(newAssignment);
     }
 
+    (db as any).assignmentsUpdatedAt = Math.max(curAsgnTs, incTs, Date.now());
     saveDatabase(db);
-    broadcastServerEvent('VISITATION_MODE_CHANGED', { mode: db.visitationMode, assignments: db.assignments });
-    broadcastServerEvent('ASSIGNMENTS_UPDATED', { assignments: db.assignments, newAssignment });
+    broadcastServerEvent('ASSIGNMENTS_UPDATED', {
+      assignments: db.assignments,
+      newAssignment,
+      specialVisitedMembers: db.specialVisitedMembers || {},
+      deletedAssignmentIds: (db as any).deletedAssignmentIds,
+      mode: db.visitationMode,
+      updatedAt: (db as any).assignmentsUpdatedAt,
+      modeUpdatedAt: Number(db.visitationModeUpdatedAt || 0)
+    });
     console.log(`[API] Central Special Assignments updated. Total: ${db.assignments.length}, Mode: ${db.visitationMode}`);
-    res.json({ success: true, count: db.assignments.length, assignments: db.assignments, mode: db.visitationMode });
+    res.json({
+      success: true,
+      count: db.assignments.length,
+      assignments: db.assignments,
+      deletedAssignmentIds: (db as any).deletedAssignmentIds,
+      mode: db.visitationMode,
+      updatedAt: (db as any).assignmentsUpdatedAt,
+      modeUpdatedAt: Number(db.visitationModeUpdatedAt || 0)
+    });
 
     // Non-blocking background sync to Supabase
     persistSystemStateToSupabase(db).catch(() => {});
@@ -4314,6 +4370,8 @@ app.post('/api/assignments/:id/toggle-completed', async (req, res) => {
 
     asgn.completedMemberIds = Array.from(compSet);
 
+    const nowTs = Date.now();
+    (db as any).assignmentsUpdatedAt = nowTs;
     saveDatabase(db);
     console.log(`[API] Special assignment ${id} member ${memberId} toggled (Special Visitation ONLY): ${isCompleted}. Total special visited: ${Object.keys(db.specialVisitedMembers).length}`);
     
@@ -4321,11 +4379,14 @@ app.post('/api/assignments/:id/toggle-completed', async (req, res) => {
     broadcastServerEvent('ASSIGNMENTS_UPDATED', {
       assignments: db.assignments,
       updatedAssignment: asgn,
-      specialVisitedMembers: db.specialVisitedMembers
+      specialVisitedMembers: db.specialVisitedMembers,
+      updatedAt: nowTs,
+      mode: db.visitationMode || 'special'
     });
     broadcastServerEvent('SPECIAL_VISITATION_UPDATED', {
       specialVisitedMembers: db.specialVisitedMembers,
-      assignments: db.assignments
+      assignments: db.assignments,
+      updatedAt: nowTs
     });
 
     res.json({
@@ -4333,7 +4394,8 @@ app.post('/api/assignments/:id/toggle-completed', async (req, res) => {
       assignment: asgn,
       isCompleted,
       completedMemberIds: asgn.completedMemberIds,
-      specialVisitedMembers: db.specialVisitedMembers
+      specialVisitedMembers: db.specialVisitedMembers,
+      updatedAt: nowTs
     });
 
     // Background sync to Supabase
@@ -4398,21 +4460,27 @@ app.post('/api/visitation/toggle-special', async (req, res) => {
       });
     }
 
+    const nowTs = Date.now();
+    (db as any).assignmentsUpdatedAt = nowTs;
     saveDatabase(db);
     broadcastServerEvent('ASSIGNMENTS_UPDATED', {
       assignments: db.assignments,
-      specialVisitedMembers: db.specialVisitedMembers
+      specialVisitedMembers: db.specialVisitedMembers,
+      updatedAt: nowTs,
+      mode: db.visitationMode || 'special'
     });
     broadcastServerEvent('SPECIAL_VISITATION_UPDATED', {
       specialVisitedMembers: db.specialVisitedMembers,
-      assignments: db.assignments
+      assignments: db.assignments,
+      updatedAt: nowTs
     });
 
     res.json({
       success: true,
       isVisited: nextState,
       specialVisitedMembers: db.specialVisitedMembers,
-      assignments: db.assignments
+      assignments: db.assignments,
+      updatedAt: nowTs
     });
 
     persistSystemStateToSupabase(db).catch(() => {});
@@ -4425,10 +4493,20 @@ app.delete('/api/assignments/:id', (req, res) => {
   try {
     const { id } = req.params;
     const db = ensureDatabase();
+    const nowTs = Date.now();
+    const delSet = new Set<string>(Array.isArray((db as any).deletedAssignmentIds) ? (db as any).deletedAssignmentIds.map(String) : []);
+    delSet.add(String(id));
+    (db as any).deletedAssignmentIds = Array.from(delSet);
+    (db as any).assignmentsUpdatedAt = nowTs;
     db.assignments = (db.assignments || []).filter((a: any) => a.id !== id);
     saveDatabase(db);
-    broadcastServerEvent('ASSIGNMENTS_UPDATED', { assignments: db.assignments });
-    res.json({ success: true, id, count: db.assignments.length });
+    broadcastServerEvent('ASSIGNMENTS_UPDATED', {
+      assignments: db.assignments,
+      deletedAssignmentIds: (db as any).deletedAssignmentIds,
+      updatedAt: nowTs,
+      mode: db.visitationMode || 'special'
+    });
+    res.json({ success: true, id, count: db.assignments.length, updatedAt: nowTs, deletedAssignmentIds: (db as any).deletedAssignmentIds });
     persistSystemStateToSupabase(db).catch(() => {});
   } catch (err: any) {
     res.status(500).json({ success: false, error: err.message });

@@ -66,16 +66,17 @@ export const IdCardsGallery: React.FC<IdCardsGalleryProps> = ({ registrants, cur
     });
   }, [uniqueGalleryRegistrants, searchQuery]);
 
-  const cardsToRender = isPrintingAll || searchQuery.trim() !== ''
-    ? filteredRegistrants
-    : filteredRegistrants.slice(0, visibleCount);
+  const cardsToRender = useMemo(() => {
+    return isPrintingAll || searchQuery.trim() !== ''
+      ? filteredRegistrants
+      : filteredRegistrants.slice(0, visibleCount);
+  }, [isPrintingAll, searchQuery, filteredRegistrants, visibleCount]);
 
   // Generate QR codes ONLY for rendered cards and use global cache (prevents mobile phone freezing)
   useEffect(() => {
     let isCancelled = false;
     const generateNeededQrs = async () => {
       const updates: Record<string, string> = {};
-      let hasChanged = false;
 
       for (const reg of cardsToRender) {
         if (!reg || !reg.uniqueCode) continue;
@@ -95,14 +96,20 @@ export const IdCardsGallery: React.FC<IdCardsGalleryProps> = ({ registrants, cur
         }
         if (url) {
           updates[reg.id] = url;
-          if (qrCodeMap[reg.id] !== url) {
-            hasChanged = true;
-          }
         }
       }
 
-      if (!isCancelled && (hasChanged || Object.keys(updates).length > Object.keys(qrCodeMap).length)) {
-        setQrCodeMap(prev => ({ ...prev, ...updates }));
+      if (!isCancelled && Object.keys(updates).length > 0) {
+        setQrCodeMap(prev => {
+          let anyDiff = false;
+          for (const k of Object.keys(updates)) {
+            if (prev[k] !== updates[k]) {
+              anyDiff = true;
+              break;
+            }
+          }
+          return anyDiff ? { ...prev, ...updates } : prev;
+        });
       }
     };
 

@@ -5858,12 +5858,12 @@ async function handleApiRequest(request, env, url, ctx = /** @type {any} */ (nul
           }
         } catch {}
       }
-      // Protect system_bundle from stale client overwrites of visitation mode, assignments, & meetingHolidays
-      if (sliceKey === "system_bundle") {
+      // Protect system_bundle & special_assignments from stale client overwrites of visitation mode, assignments, & meetingHolidays
+      if (sliceKey === "system_bundle" || sliceKey === "special_assignments") {
         try {
           const incomingSys = JSON.parse(rawBodyStr);
           if (incomingSys && typeof incomingSys === "object") {
-            const existingRaw = await getRawSliceFromD1(env, "system_bundle", "{}");
+            const existingRaw = await getRawSliceFromD1(env, sliceKey, "{}");
             const existingSys = existingRaw ? JSON.parse(existingRaw) : {};
             if (existingSys && typeof existingSys === "object") {
               const incModeTs = Number(incomingSys.visitationModeUpdatedAt || 0);
@@ -5873,23 +5873,104 @@ async function handleApiRequest(request, env, url, ctx = /** @type {any} */ (nul
               const incHolTs = Number(incomingSys.meetingHolidaysUpdatedAt || 0);
               const extHolTs = Number(existingSys.meetingHolidaysUpdatedAt || 0);
 
+              const mergedDelSet = new Set([
+                ...(Array.isArray(existingSys.deletedAssignmentIds) ? existingSys.deletedAssignmentIds.map(String) : []),
+                ...(Array.isArray(incomingSys.deletedAssignmentIds) ? incomingSys.deletedAssignmentIds.map(String) : [])
+              ]);
+              if (mergedDelSet.size > 0) {
+                incomingSys.deletedAssignmentIds = Array.from(mergedDelSet);
+              }
+
               if (extModeTs > incModeTs && (existingSys.visitationMode === "general" || existingSys.visitationMode === "special")) {
                 incomingSys.visitationMode = existingSys.visitationMode;
                 incomingSys.visitationModeUpdatedAt = extModeTs;
               }
-              if (extAsgnTs > incAsgnTs || (extAsgnTs === 0 && incAsgnTs === 0 && Array.isArray(existingSys.assignments) && existingSys.assignments.length > 0 && (!Array.isArray(incomingSys.assignments) || incomingSys.assignments.length === 0) && incomingSys.visitationMode === "special")) {
-                if (Array.isArray(existingSys.assignments)) incomingSys.assignments = existingSys.assignments;
+
+              const extAssignments = Array.isArray(existingSys.assignments)
+                ? existingSys.assignments.filter((a) => a && a.id && !mergedDelSet.has(String(a.id)))
+                : [];
+              const incAssignments = Array.isArray(incomingSys.assignments)
+                ? incomingSys.assignments.filter((a) => a && a.id && !mergedDelSet.has(String(a.id)))
+                : [];
+
+              const isStaleOverwrite =
+                extAsgnTs > incAsgnTs ||
+                (extAsgnTs === incAsgnTs && extAssignments.length > 0 && incAssignments.length === 0 && incomingSys.visitationMode !== "general") ||
+                (incAsgnTs === 0 && extAssignments.length > 0 && incAssignments.length === 0 && incomingSys.visitationMode !== "general");
+
+              if (isStaleOverwrite) {
+                incomingSys.assignments = extAssignments;
                 if (existingSys.specialVisitedMembers && typeof existingSys.specialVisitedMembers === "object") {
                   incomingSys.specialVisitedMembers = { ...(incomingSys.specialVisitedMembers || {}), ...existingSys.specialVisitedMembers };
                 }
                 if (extAsgnTs > 0) incomingSys.assignmentsUpdatedAt = extAsgnTs;
+              } else if (Array.isArray(incomingSys.assignments)) {
+                incomingSys.assignments = incAssignments;
               }
-              if (extHolTs > incHolTs && existingSys.meetingHolidays && typeof existingSys.meetingHolidays === "object") {
+
+              if (sliceKey === "system_bundle" && extHolTs > incHolTs && existingSys.meetingHolidays && typeof existingSys.meetingHolidays === "object") {
                 incomingSys.meetingHolidays = existingSys.meetingHolidays;
                 incomingSys.meetingHolidaysUpdatedAt = extHolTs;
               }
+              if (sliceKey === "system_bundle") {
+                // Merge visitationNotes additively minus tombstones so stale devices never wipe notes
+                const mergedDelNotes = new Set([
+                  ...(Array.isArray(existingSys.deletedVisitationNoteIds) ? existingSys.deletedVisitationNoteIds.map(String) : []),
+                  ...(Array.isArray(incomingSys.deletedVisitationNoteIds) ? incomingSys.deletedVisitationNoteIds.map(String) : [])
+                ]);
+                if (mergedDelNotes.size > 0) {
+                  incomingSys.deletedVisitationNoteIds = Array.from(mergedDelNotes);
+                }
+                const noteMap = new Map();
+                for (const n of Array.isArray(existingSys.visitationNotes) ? existingSys.visitationNotes : []) {
+                  if (n && n.id && !mergedDelNotes.has(String(n.id))) noteMap.set(String(n.id), n);
+                }
+                for (const n of Array.isArray(incomingSys.visitationNotes) ? incomingSys.visitationNotes : []) {
+                  if (n && n.id && !mergedDelNotes.has(String(n.id))) noteMap.set(String(n.id), n);
+                }
+                incomingSys.visitationNotes = Array.from(noteMap.values());
+                // Never allow system_bundle to carry stale events or kahoot arrays that could clobber dedicated slices
+                delete incomingSys.communityEvents;
+                delete incomingSys.deletedEventIds;
+                delete incomingSys.eventGroups;
+                delete incomingSys.eventRegistrations;
+                delete incomingSys.eventPayments;
+                delete incomingSys.eventBuses;
+                delete incomingSys.eventAttendances;
+                delete incomingSys.eventAuditLogs;
+                delete incomingSys.eventStaffAssignments;
+                delete incomingSys.kahootQuizzes;
+                delete incomingSys.deletedKahootQuizIds;
+                delete incomingSys.kahootSessions;
+                delete incomingSys.kahootSoloScores;
+                delete incomingSys.kahootQuestionBank;
+              }
               rawBodyStr = JSON.stringify(incomingSys);
             }
+          }
+        } catch {}
+      }
+      // Monotonic merge shield for events_bundle (prevents stale iOS/desktop cache from wiping new trips/conferences/registrations)
+      if (sliceKey === "events_bundle") {
+        try {
+          const incomingEv = JSON.parse(rawBodyStr);
+          if (incomingEv && typeof incomingEv === "object") {
+            const existingRaw = await getRawSliceFromD1(env, "events_bundle", "{}");
+            const existingEv = existingRaw ? JSON.parse(existingRaw) : {};
+            const merged = mergeWorkerEventsBundle(existingEv, incomingEv, nowTs);
+            rawBodyStr = JSON.stringify(merged);
+          }
+        } catch {}
+      }
+      // Monotonic merge shield for kahoot_bundle (prevents stale clients from wiping competitions/sessions/scores)
+      if (sliceKey === "kahoot_bundle") {
+        try {
+          const incomingKh = JSON.parse(rawBodyStr);
+          if (incomingKh && typeof incomingKh === "object") {
+            const existingRaw = await getRawSliceFromD1(env, "kahoot_bundle", "{}");
+            const existingKh = existingRaw ? JSON.parse(existingRaw) : {};
+            const merged = mergeWorkerKahootBundle(existingKh, incomingKh, nowTs);
+            rawBodyStr = JSON.stringify(merged);
           }
         } catch {}
       }
@@ -6352,32 +6433,48 @@ async function handleApiRequest(request, env, url, ctx = /** @type {any} */ (nul
     if (!spec || typeof spec !== "object") spec = {};
     if (!sys || typeof sys !== "object") sys = {};
 
+    const deletedAssignmentIds = Array.from(new Set([
+      ...(Array.isArray(sys.deletedAssignmentIds) ? sys.deletedAssignmentIds.map(String) : []),
+      ...(Array.isArray(spec.deletedAssignmentIds) ? spec.deletedAssignmentIds.map(String) : [])
+    ]));
+    const delSet = new Set(deletedAssignmentIds);
+
     const specModeTs = Number(spec.visitationModeUpdatedAt || 0);
     const sysModeTs = Number(sys.visitationModeUpdatedAt || 0);
-    const mode = specModeTs >= sysModeTs
+    let mode = specModeTs >= sysModeTs
       ? (spec.visitationMode === "special" ? "special" : (sys.visitationMode === "special" && specModeTs === 0 ? "special" : "general"))
       : (sys.visitationMode === "special" ? "special" : "general");
     const visitationModeUpdatedAt = Math.max(specModeTs, sysModeTs);
 
     const specAsgnTs = Number(spec.assignmentsUpdatedAt || 0);
     const sysAsgnTs = Number(sys.assignmentsUpdatedAt || 0);
-    const assignments = specAsgnTs >= sysAsgnTs
-      ? (Array.isArray(spec.assignments) ? spec.assignments : (Array.isArray(sys.assignments) ? sys.assignments : []))
-      : (Array.isArray(sys.assignments) ? sys.assignments : (Array.isArray(spec.assignments) ? spec.assignments : []));
+    const specList = Array.isArray(spec.assignments) ? spec.assignments.filter((a) => a && a.id && !delSet.has(String(a.id))) : [];
+    const sysList = Array.isArray(sys.assignments) ? sys.assignments.filter((a) => a && a.id && !delSet.has(String(a.id))) : [];
+    let assignments;
+    if (specAsgnTs > sysAsgnTs) {
+      assignments = specList;
+    } else if (sysAsgnTs > specAsgnTs) {
+      assignments = sysList;
+    } else {
+      assignments = specList.length >= sysList.length ? specList : sysList;
+    }
     const assignmentsUpdatedAt = Math.max(specAsgnTs, sysAsgnTs);
 
     const specialVisitedMembers = {
       ...(sys.specialVisitedMembers && typeof sys.specialVisitedMembers === "object" ? sys.specialVisitedMembers : {}),
       ...(spec.specialVisitedMembers && typeof spec.specialVisitedMembers === "object" ? spec.specialVisitedMembers : {})
     };
-    const deletedAssignmentIds = Array.from(new Set([
-      ...(Array.isArray(sys.deletedAssignmentIds) ? sys.deletedAssignmentIds : []),
-      ...(Array.isArray(spec.deletedAssignmentIds) ? spec.deletedAssignmentIds : [])
-    ]));
+
+    if (mode === "general" && visitationModeUpdatedAt > assignmentsUpdatedAt) {
+      assignments = [];
+    } else if (mode === "general" && assignments.length > 0 && assignmentsUpdatedAt >= visitationModeUpdatedAt) {
+      mode = "special";
+    }
+
     return {
       mode,
       visitationModeUpdatedAt,
-      assignments: mode === "general" && specModeTs >= assignmentsUpdatedAt && sysModeTs >= assignmentsUpdatedAt ? [] : assignments,
+      assignments,
       assignmentsUpdatedAt,
       specialVisitedMembers,
       deletedAssignmentIds,
@@ -6459,6 +6556,7 @@ async function handleApiRequest(request, env, url, ctx = /** @type {any} */ (nul
         success: true,
         assignments: st.assignments,
         specialVisitedMembers: st.specialVisitedMembers,
+        deletedAssignmentIds: st.deletedAssignmentIds,
         mode: st.mode,
         updatedAt: st.assignmentsUpdatedAt,
         modeUpdatedAt: st.visitationModeUpdatedAt,
@@ -6477,11 +6575,32 @@ async function handleApiRequest(request, env, url, ctx = /** @type {any} */ (nul
       const newAsgn = b?.newAssignment && typeof b.newAssignment === "object" ? b.newAssignment : null;
       const incTs = Number(b?.updatedAt || nowTs);
 
+      // Reject stale out-of-order overwrite requests (prevents older tabs from wiping newer assignments)
+      if (!newAsgn && incTs > 0 && incTs < st.assignmentsUpdatedAt) {
+        return new Response(
+          JSON.stringify({
+            success: true,
+            staleRejected: true,
+            count: st.assignments.length,
+            assignments: st.assignments,
+            specialVisitedMembers: st.specialVisitedMembers,
+            deletedAssignmentIds: st.deletedAssignmentIds,
+            mode: st.mode,
+            updatedAt: st.assignmentsUpdatedAt,
+            modeUpdatedAt: st.visitationModeUpdatedAt,
+            version: edgeStateVersion
+          }),
+          { headers: cors }
+        );
+      }
+
       if (reqMode === "general" || reqMode === "special") {
-        st.mode = reqMode;
-        st.visitationModeUpdatedAt = Math.max(st.visitationModeUpdatedAt, incTs);
-        if (reqMode === "general" && !newAsgn) {
-          st.assignments = [];
+        if (incTs >= st.visitationModeUpdatedAt || newAsgn) {
+          st.mode = reqMode;
+          st.visitationModeUpdatedAt = Math.max(st.visitationModeUpdatedAt, incTs);
+          if (reqMode === "general" && !newAsgn) {
+            st.assignments = [];
+          }
         }
       }
       if (newAsgn && newAsgn.id) {
@@ -6492,9 +6611,12 @@ async function handleApiRequest(request, env, url, ctx = /** @type {any} */ (nul
       if (st.mode === "general" && !newAsgn) {
         st.assignments = [];
       } else {
-        const delSet = new Set(st.deletedAssignmentIds || []);
+        const delSet = new Set((st.deletedAssignmentIds || []).map(String));
         if (Array.isArray(b?.deletedAssignmentIds)) {
           b.deletedAssignmentIds.forEach((did) => did && delSet.add(String(did)));
+        }
+        if (newAsgn && newAsgn.id) {
+          delSet.delete(String(newAsgn.id));
         }
         st.deletedAssignmentIds = Array.from(delSet);
 
@@ -6504,15 +6626,12 @@ async function handleApiRequest(request, env, url, ctx = /** @type {any} */ (nul
           } else {
             const byId = new Map();
             b.assignments.forEach((a) => {
-              if (a && a.id && !delSet.has(a.id)) byId.set(a.id, a);
+              if (a && a.id && !delSet.has(String(a.id))) byId.set(a.id, a);
             });
             if (Array.isArray(st.assignments) && b?.replaceAll !== true) {
               st.assignments.forEach((oldA) => {
-                if (oldA && oldA.id && !delSet.has(oldA.id) && !byId.has(oldA.id)) {
-                  // Only keep server-only assignment if incoming wasn't explicitly deleting it
-                  if (!Array.isArray(b?.assignments) || newAsgn) {
-                    byId.set(oldA.id, oldA);
-                  }
+                if (oldA && oldA.id && !delSet.has(String(oldA.id)) && !byId.has(oldA.id)) {
+                  byId.set(oldA.id, oldA);
                 }
               });
             }
@@ -6520,29 +6639,27 @@ async function handleApiRequest(request, env, url, ctx = /** @type {any} */ (nul
           }
         }
         if (newAsgn && newAsgn.id) {
-          st.deletedAssignmentIds = (st.deletedAssignmentIds || []).filter((id) => id !== newAsgn.id);
           const idx = st.assignments.findIndex((a) => a && a.id === newAsgn.id);
           if (idx >= 0) st.assignments[idx] = { ...st.assignments[idx], ...newAsgn };
           else st.assignments.unshift(newAsgn);
         }
       }
 
-      st.assignmentsUpdatedAt = Math.max(st.assignmentsUpdatedAt, incTs);
+      if (b?.specialVisitedMembers && typeof b.specialVisitedMembers === "object") {
+        st.specialVisitedMembers = b.specialVisitedMembers;
+      }
+
+      st.assignmentsUpdatedAt = Math.max(st.assignmentsUpdatedAt, incTs, nowTs);
       const saved = await saveSpecialVisitationState(st, nowTs);
       const roomNs = env.REALTIME_ROOM || env.REALTIME;
       if (roomNs) {
         try {
           const stub = roomNs.get(roomNs.idFromName("main"));
           stub.rpcBroadcast({
-            type: "visitation_mode_live_sync",
-            mode: saved.visitationMode,
-            updatedAt: saved.visitationModeUpdatedAt,
-            at: nowTs
-          });
-          stub.rpcBroadcast({
             type: "assignments_live_sync",
             assignments: saved.assignments,
             specialVisitedMembers: saved.specialVisitedMembers,
+            deletedAssignmentIds: saved.deletedAssignmentIds,
             mode: saved.visitationMode,
             updatedAt: saved.assignmentsUpdatedAt,
             modeUpdatedAt: saved.visitationModeUpdatedAt,
@@ -6557,8 +6674,10 @@ async function handleApiRequest(request, env, url, ctx = /** @type {any} */ (nul
           count: saved.assignments.length,
           assignments: saved.assignments,
           specialVisitedMembers: saved.specialVisitedMembers,
+          deletedAssignmentIds: saved.deletedAssignmentIds,
           mode: saved.visitationMode,
           updatedAt: saved.assignmentsUpdatedAt,
+          modeUpdatedAt: saved.visitationModeUpdatedAt,
           version: edgeStateVersion
         }),
         { headers: cors }
@@ -6640,6 +6759,7 @@ async function handleApiRequest(request, env, url, ctx = /** @type {any} */ (nul
             type: "assignments_live_sync",
             assignments: saved.assignments,
             specialVisitedMembers: saved.specialVisitedMembers,
+            deletedAssignmentIds: saved.deletedAssignmentIds,
             mode: saved.visitationMode,
             updatedAt: saved.assignmentsUpdatedAt,
             modeUpdatedAt: saved.visitationModeUpdatedAt,
@@ -6648,7 +6768,7 @@ async function handleApiRequest(request, env, url, ctx = /** @type {any} */ (nul
         } catch {}
       }
       return new Response(
-        JSON.stringify({ success: true, assignments: saved.assignments, version: edgeStateVersion }),
+        JSON.stringify({ success: true, assignments: saved.assignments, deletedAssignmentIds: saved.deletedAssignmentIds, updatedAt: saved.assignmentsUpdatedAt, version: edgeStateVersion }),
         { headers: cors }
       );
     });
@@ -6768,6 +6888,459 @@ async function handleApiRequest(request, env, url, ctx = /** @type {any} */ (nul
         } catch {}
       }
       return new Response(JSON.stringify({ success: true, visitationNotes: sys.visitationNotes, version: edgeStateVersion }), { headers: cors });
+    });
+  }
+
+  // ============================================================================
+  // AUTHORITATIVE COMMUNITY EVENTS & KAHOOT COMPETITIONS MERGE HELPERS & ROUTES
+  // Guarantees 100% consistent sync across Windows, Android, and iPhone (iOS PWA)
+  // ============================================================================
+  function mergeWorkerRecordsByTimestamp(existingArr, incomingArr, deletedSet = null) {
+    const map = new Map();
+    const getRecTs = (r) => {
+      if (!r || typeof r !== "object") return 0;
+      const raw = r.updatedAt || r.modifiedAt || r.createdAt || r.registeredAt || r.timestamp || 0;
+      if (typeof raw === "number") return raw;
+      const parsed = Date.parse(String(raw));
+      return Number.isNaN(parsed) ? 0 : parsed;
+    };
+    for (const item of Array.isArray(existingArr) ? existingArr : []) {
+      if (!item || !item.id) continue;
+      const id = String(item.id);
+      if (deletedSet && deletedSet.has(id)) continue;
+      map.set(id, item);
+    }
+    for (const item of Array.isArray(incomingArr) ? incomingArr : []) {
+      if (!item || !item.id) continue;
+      const id = String(item.id);
+      if (deletedSet && deletedSet.has(id)) continue;
+      const prev = map.get(id);
+      if (!prev || getRecTs(item) >= getRecTs(prev)) {
+        map.set(id, item);
+      }
+    }
+    return Array.from(map.values());
+  }
+
+  function mergeWorkerEventsBundle(existingRawObj, incomingRawObj, nowTs = Date.now()) {
+    const ext = existingRawObj && typeof existingRawObj === "object" && !Array.isArray(existingRawObj) ? existingRawObj : {};
+    const inc = incomingRawObj && typeof incomingRawObj === "object" && !Array.isArray(incomingRawObj) ? incomingRawObj : {};
+    const deletedSet = new Set([
+      ...(Array.isArray(ext.deletedEventIds) ? ext.deletedEventIds.map(String) : []),
+      ...(Array.isArray(inc.deletedEventIds) ? inc.deletedEventIds.map(String) : [])
+    ]);
+    const extTs = Number(ext.updatedAt || 0);
+    const incTs = Number(inc.updatedAt || 0);
+    const nextTs = Math.max(extTs, incTs, nowTs);
+
+    const mergedEvents = mergeWorkerRecordsByTimestamp(ext.communityEvents, inc.communityEvents, deletedSet);
+    const mergedGroups = mergeWorkerRecordsByTimestamp(ext.eventGroups, inc.eventGroups);
+    const mergedRegs = mergeWorkerRecordsByTimestamp(ext.eventRegistrations, inc.eventRegistrations);
+    const mergedPayments = mergeWorkerRecordsByTimestamp(ext.eventPayments, inc.eventPayments);
+    const mergedBuses =
+      incTs >= extTs && Array.isArray(inc.eventBuses)
+        ? inc.eventBuses
+        : mergeWorkerRecordsByTimestamp(ext.eventBuses, inc.eventBuses);
+    const mergedAtt =
+      incTs >= extTs && Array.isArray(inc.eventAttendances)
+        ? inc.eventAttendances
+        : mergeWorkerRecordsByTimestamp(ext.eventAttendances, inc.eventAttendances);
+    const mergedLogs = mergeWorkerRecordsByTimestamp(ext.eventAuditLogs, inc.eventAuditLogs)
+      .sort((a, b) => Date.parse(String(b?.createdAt || 0)) - Date.parse(String(a?.createdAt || 0)))
+      .slice(0, 500);
+    const mergedStaff =
+      incTs >= extTs && Array.isArray(inc.eventStaffAssignments)
+        ? inc.eventStaffAssignments
+        : mergeWorkerRecordsByTimestamp(ext.eventStaffAssignments, inc.eventStaffAssignments);
+
+    return {
+      communityEvents: mergedEvents,
+      deletedEventIds: Array.from(deletedSet),
+      eventGroups: mergedGroups,
+      eventRegistrations: mergedRegs,
+      eventPayments: mergedPayments,
+      eventBuses: mergedBuses,
+      eventAttendances: mergedAtt,
+      eventAuditLogs: mergedLogs,
+      eventStaffAssignments: mergedStaff,
+      updatedAt: nextTs
+    };
+  }
+
+  function mergeWorkerKahootBundle(existingRawObj, incomingRawObj, nowTs = Date.now()) {
+    const ext = existingRawObj && typeof existingRawObj === "object" && !Array.isArray(existingRawObj) ? existingRawObj : {};
+    const inc = incomingRawObj && typeof incomingRawObj === "object" && !Array.isArray(incomingRawObj) ? incomingRawObj : {};
+    const deletedSet = new Set([
+      "quiz_daniel_three_youths",
+      ...(Array.isArray(ext.deletedKahootQuizIds) ? ext.deletedKahootQuizIds.map(String) : []),
+      ...(Array.isArray(inc.deletedKahootQuizIds) ? inc.deletedKahootQuizIds.map(String) : [])
+    ]);
+    const extTs = Number(ext.updatedAt || 0);
+    const incTs = Number(inc.updatedAt || 0);
+    const nextTs = Math.max(extTs, incTs, nowTs);
+
+    const mergedQuizzes = mergeWorkerRecordsByTimestamp(ext.kahootQuizzes, inc.kahootQuizzes, deletedSet)
+      .map((q) => ({ ...q, isPublished: q.isPublished !== false }))
+      .sort((a, b) => Date.parse(String(b?.createdAt || 0)) - Date.parse(String(a?.createdAt || 0)));
+
+    const mergedSessions = { ...(ext.kahootSessions && typeof ext.kahootSessions === "object" ? ext.kahootSessions : {}) };
+    if (inc.kahootSessions && typeof inc.kahootSessions === "object") {
+      for (const [pin, sess] of Object.entries(inc.kahootSessions)) {
+        if (!pin) continue;
+        if (!sess) {
+          delete mergedSessions[pin];
+          continue;
+        }
+        const prev = mergedSessions[pin];
+        const prevTs = Math.max(Number(prev?.updatedAt || 0), Date.parse(String(prev?.startedAt || 0)) || 0, Number(prev?.questionStartedAt || 0));
+        const nextSessTs = Math.max(Number(sess?.updatedAt || 0), Date.parse(String(sess?.startedAt || 0)) || 0, Number(sess?.questionStartedAt || 0));
+        if (!prev || nextSessTs >= prevTs) {
+          const mergedPlayers = {
+            ...(prev?.players && typeof prev.players === "object" ? prev.players : {}),
+            ...(sess?.players && typeof sess.players === "object" ? sess.players : {})
+          };
+          mergedSessions[pin] = { ...prev, ...sess, players: mergedPlayers };
+        }
+      }
+    }
+    // Remove sessions belonging to deleted quizzes
+    for (const [pin, sess] of Object.entries(mergedSessions)) {
+      if (!sess || (sess.quizId && deletedSet.has(String(sess.quizId)))) {
+        delete mergedSessions[pin];
+      }
+    }
+
+    const soloMap = new Map();
+    const putSolo = (arr) => {
+      for (const sc of Array.isArray(arr) ? arr : []) {
+        if (!sc || !sc.quizId || !sc.playerId) continue;
+        if (deletedSet.has(String(sc.quizId))) continue;
+        const k = `${sc.quizId}__${sc.playerId}`;
+        const prev = soloMap.get(k);
+        const prevTs = Date.parse(String(prev?.updatedAt || prev?.completedAt || 0)) || 0;
+        const incScoreTs = Date.parse(String(sc.updatedAt || sc.completedAt || 0)) || 0;
+        if (!prev || incScoreTs >= prevTs || Number(sc.score || 0) > Number(prev.score || 0)) {
+          soloMap.set(k, sc);
+        }
+      }
+    };
+    putSolo(ext.kahootSoloScores);
+    putSolo(inc.kahootSoloScores);
+    const mergedSoloScores = Array.from(soloMap.values()).sort((a, b) => Number(b.score || 0) - Number(a.score || 0));
+
+    const mergedBank = mergeWorkerRecordsByTimestamp(ext.kahootQuestionBank, inc.kahootQuestionBank);
+
+    return {
+      kahootQuizzes: mergedQuizzes,
+      deletedKahootQuizIds: Array.from(deletedSet),
+      kahootSessions: mergedSessions,
+      kahootSoloScores: mergedSoloScores,
+      kahootQuestionBank: mergedBank,
+      updatedAt: nextTs
+    };
+  }
+
+  async function loadWorkerKahootBundle() {
+    const raw = await getRawSliceFromD1(env, "kahoot_bundle", "{}");
+    let parsed = {};
+    try { parsed = raw ? JSON.parse(raw) : {}; } catch { parsed = {}; }
+    return mergeWorkerKahootBundle(parsed, {}, Number(parsed?.updatedAt || 0));
+  }
+
+  async function saveAndBroadcastKahootBundle(bundleObj, nowTs = Date.now()) {
+    const finalBundle = { ...bundleObj, updatedAt: Math.max(Number(bundleObj?.updatedAt || 0), nowTs) };
+    await saveRawSliceToD1(env, "kahoot_bundle", JSON.stringify(finalBundle), nowTs);
+    const roomNs = env.REALTIME_ROOM || env.REALTIME;
+    if (roomNs) {
+      try {
+        roomNs.get(roomNs.idFromName("main")).rpcBroadcast({
+          type: "kahoot_bundle_sync",
+          payload: finalBundle,
+          version: edgeStateVersion,
+          at: nowTs
+        });
+      } catch {}
+    }
+    return finalBundle;
+  }
+
+  if (path === "/api/community-events" && method === "GET") {
+    const raw = await getRawSliceFromD1(env, "events_bundle", "{}");
+    let parsed = {};
+    try { parsed = raw ? JSON.parse(raw) : {}; } catch { parsed = {}; }
+    const bundle = mergeWorkerEventsBundle(parsed, {}, Number(parsed?.updatedAt || 0));
+    return new Response(
+      JSON.stringify({ success: true, ...bundle, version: edgeStateVersion }),
+      { headers: { ...cors, "Cache-Control": "no-store, no-cache, must-revalidate" } }
+    );
+  }
+
+  if (path === "/api/community-events/sync" && method === "POST") {
+    return await enqueueWrite(async () => {
+      const b = await request.json().catch(() => ({}));
+      const nowTs = Date.now();
+      const existingRaw = await getRawSliceFromD1(env, "events_bundle", "{}");
+      let existingObj = {};
+      try { existingObj = existingRaw ? JSON.parse(existingRaw) : {}; } catch { existingObj = {}; }
+      const merged = mergeWorkerEventsBundle(existingObj, b, nowTs);
+      await saveRawSliceToD1(env, "events_bundle", JSON.stringify(merged), nowTs);
+      const roomNs = env.REALTIME_ROOM || env.REALTIME;
+      if (roomNs) {
+        try {
+          roomNs.get(roomNs.idFromName("main")).rpcBroadcast({
+            type: "events_bundle_sync",
+            payload: merged,
+            version: edgeStateVersion,
+            at: nowTs
+          });
+        } catch {}
+      }
+      return new Response(
+        JSON.stringify({ success: true, ...merged, version: edgeStateVersion }),
+        { headers: { ...cors, "Cache-Control": "no-store, no-cache, must-revalidate" } }
+      );
+    });
+  }
+
+  if (path === "/api/kahoot/live-state" && method === "GET") {
+    const kh = await loadWorkerKahootBundle();
+    return new Response(
+      JSON.stringify({
+        success: true,
+        quizzes: kh.kahootQuizzes,
+        kahootQuizzes: kh.kahootQuizzes,
+        deletedQuizIds: kh.deletedKahootQuizIds,
+        deletedKahootQuizIds: kh.deletedKahootQuizIds,
+        sessions: kh.kahootSessions,
+        kahootSessions: kh.kahootSessions,
+        soloScores: kh.kahootSoloScores,
+        kahootSoloScores: kh.kahootSoloScores,
+        questionBank: kh.kahootQuestionBank,
+        kahootQuestionBank: kh.kahootQuestionBank,
+        updatedAt: kh.updatedAt,
+        serverTime: Date.now(),
+        version: edgeStateVersion
+      }),
+      { headers: { ...cors, "Cache-Control": "no-store, no-cache, must-revalidate" } }
+    );
+  }
+
+  if (path === "/api/kahoot/sync" && method === "POST") {
+    return await enqueueWrite(async () => {
+      const b = await request.json().catch(() => ({}));
+      const nowTs = Date.now();
+      const existing = await loadWorkerKahootBundle();
+      const merged = mergeWorkerKahootBundle(existing, b, nowTs);
+      const saved = await saveAndBroadcastKahootBundle(merged, nowTs);
+      return new Response(
+        JSON.stringify({ success: true, ...saved, version: edgeStateVersion }),
+        { headers: { ...cors, "Cache-Control": "no-store" } }
+      );
+    });
+  }
+
+  if (path === "/api/kahoot/quizzes" && method === "POST") {
+    return await enqueueWrite(async () => {
+      const b = await request.json().catch(() => ({}));
+      const nowTs = Date.now();
+      const quiz = b?.quiz && typeof b.quiz === "object" ? b.quiz : b;
+      const existing = await loadWorkerKahootBundle();
+      if (quiz && quiz.id) {
+        const delSet = new Set(existing.deletedKahootQuizIds || []);
+        delSet.delete(String(quiz.id));
+        const normalized = { ...quiz, isPublished: quiz.isPublished !== false, updatedAt: quiz.updatedAt || new Date(nowTs).toISOString() };
+        const nextQuizzes = [normalized, ...(existing.kahootQuizzes || []).filter((q) => q && q.id !== normalized.id)];
+        const saved = await saveAndBroadcastKahootBundle({
+          ...existing,
+          kahootQuizzes: nextQuizzes,
+          deletedKahootQuizIds: Array.from(delSet)
+        }, nowTs);
+        return new Response(JSON.stringify({ success: true, quizzes: saved.kahootQuizzes, version: edgeStateVersion }), { headers: cors });
+      }
+      return new Response(JSON.stringify({ success: false, error: "Invalid quiz payload" }), { status: 400, headers: cors });
+    });
+  }
+
+  if (path.startsWith("/api/kahoot/quizzes/") && method === "DELETE") {
+    return await enqueueWrite(async () => {
+      const quizId = decodeURIComponent(path.replace("/api/kahoot/quizzes/", "").split("/")[0]);
+      const nowTs = Date.now();
+      const existing = await loadWorkerKahootBundle();
+      const delSet = new Set(existing.deletedKahootQuizIds || []);
+      if (quizId) delSet.add(quizId);
+      const nextQuizzes = (existing.kahootQuizzes || []).filter((q) => q && q.id !== quizId);
+      const nextSessions = { ...(existing.kahootSessions || {}) };
+      for (const [pin, s] of Object.entries(nextSessions)) {
+        if (!s || s.quizId === quizId) delete nextSessions[pin];
+      }
+      const nextSolo = (existing.kahootSoloScores || []).filter((s) => s && s.quizId !== quizId);
+      const saved = await saveAndBroadcastKahootBundle({
+        ...existing,
+        kahootQuizzes: nextQuizzes,
+        deletedKahootQuizIds: Array.from(delSet),
+        kahootSessions: nextSessions,
+        kahootSoloScores: nextSolo
+      }, nowTs);
+      return new Response(JSON.stringify({ success: true, quizzes: saved.kahootQuizzes, version: edgeStateVersion }), { headers: cors });
+    });
+  }
+
+  if (path === "/api/kahoot/sessions" && method === "POST") {
+    return await enqueueWrite(async () => {
+      const b = await request.json().catch(() => ({}));
+      const nowTs = Date.now();
+      const session = b?.session && typeof b.session === "object" ? b.session : b;
+      const pin = String(session?.id || "").trim();
+      if (!pin) {
+        return new Response(JSON.stringify({ success: false, error: "Missing session pin" }), { status: 400, headers: cors });
+      }
+      const existing = await loadWorkerKahootBundle();
+      const prevSess = existing.kahootSessions?.[pin];
+      const mergedPlayers = {
+        ...(prevSess?.players && typeof prevSess.players === "object" ? prevSess.players : {}),
+        ...(session?.players && typeof session.players === "object" ? session.players : {})
+      };
+      const nextSessions = {
+        ...(existing.kahootSessions || {}),
+        [pin]: { ...prevSess, ...session, players: mergedPlayers, updatedAt: nowTs }
+      };
+      const saved = await saveAndBroadcastKahootBundle({ ...existing, kahootSessions: nextSessions }, nowTs);
+      return new Response(JSON.stringify({ success: true, sessions: saved.kahootSessions, version: edgeStateVersion }), { headers: cors });
+    });
+  }
+
+  if (path.startsWith("/api/kahoot/sessions/") && method === "DELETE") {
+    return await enqueueWrite(async () => {
+      const pin = decodeURIComponent(path.replace("/api/kahoot/sessions/", "").split("/")[0]).trim();
+      const nowTs = Date.now();
+      const existing = await loadWorkerKahootBundle();
+      const nextSessions = { ...(existing.kahootSessions || {}) };
+      delete nextSessions[pin];
+      const saved = await saveAndBroadcastKahootBundle({ ...existing, kahootSessions: nextSessions }, nowTs);
+      return new Response(JSON.stringify({ success: true, sessions: saved.kahootSessions, version: edgeStateVersion }), { headers: cors });
+    });
+  }
+
+  if (path.startsWith("/api/kahoot/sessions/") && path.endsWith("/join") && method === "POST") {
+    return await enqueueWrite(async () => {
+      const pin = decodeURIComponent(path.replace("/api/kahoot/sessions/", "").replace(/\/join$/, "")).trim();
+      const b = await request.json().catch(() => ({}));
+      const player = b?.player && typeof b.player === "object" ? b.player : b;
+      const nowTs = Date.now();
+      const existing = await loadWorkerKahootBundle();
+      const sess = existing.kahootSessions?.[pin];
+      if (!sess || !player?.id) {
+        return new Response(JSON.stringify({ success: false, error: "Session not found" }), { status: 404, headers: cors });
+      }
+      const nextSess = {
+        ...sess,
+        players: { ...(sess.players || {}), [player.id]: { ...(sess.players?.[player.id] || {}), ...player } },
+        updatedAt: nowTs
+      };
+      const saved = await saveAndBroadcastKahootBundle({
+        ...existing,
+        kahootSessions: { ...(existing.kahootSessions || {}), [pin]: nextSess }
+      }, nowTs);
+      return new Response(JSON.stringify({ success: true, session: nextSess, sessions: saved.kahootSessions, version: edgeStateVersion }), { headers: cors });
+    });
+  }
+
+  if (path.startsWith("/api/kahoot/sessions/") && path.endsWith("/answer") && method === "POST") {
+    return await enqueueWrite(async () => {
+      const pin = decodeURIComponent(path.replace("/api/kahoot/sessions/", "").replace(/\/answer$/, "")).trim();
+      const b = await request.json().catch(() => ({}));
+      const nowTs = Date.now();
+      const existing = await loadWorkerKahootBundle();
+      const sess = existing.kahootSessions?.[pin];
+      const playerId = String(b?.playerId || b?.player?.id || "").trim();
+      if (!sess || !playerId) {
+        return new Response(JSON.stringify({ success: false, error: "Session or player not found" }), { status: 404, headers: cors });
+      }
+      const curPlayer = (sess.players && sess.players[playerId]) || b?.player || { id: playerId };
+      const updatedPlayer = b?.player && typeof b.player === "object"
+        ? { ...curPlayer, ...b.player }
+        : {
+            ...curPlayer,
+            ...(b?.updatedPlayer && typeof b.updatedPlayer === "object" ? b.updatedPlayer : {}),
+            answers: {
+              ...(curPlayer.answers || {}),
+              ...(b?.questionId ? { [b.questionId]: b.answerRecord || b } : {})
+            }
+          };
+      const nextSess = {
+        ...sess,
+        players: { ...(sess.players || {}), [playerId]: updatedPlayer },
+        updatedAt: nowTs
+      };
+      const saved = await saveAndBroadcastKahootBundle({
+        ...existing,
+        kahootSessions: { ...(existing.kahootSessions || {}), [pin]: nextSess }
+      }, nowTs);
+      return new Response(JSON.stringify({ success: true, session: nextSess, sessions: saved.kahootSessions, version: edgeStateVersion }), { headers: cors });
+    });
+  }
+
+  if (path.startsWith("/api/kahoot/sessions/") && path.endsWith("/kick") && method === "POST") {
+    return await enqueueWrite(async () => {
+      const pin = decodeURIComponent(path.replace("/api/kahoot/sessions/", "").replace(/\/kick$/, "")).trim();
+      const b = await request.json().catch(() => ({}));
+      const playerId = String(b?.playerId || "").trim();
+      const nowTs = Date.now();
+      const existing = await loadWorkerKahootBundle();
+      const sess = existing.kahootSessions?.[pin];
+      if (!sess || !playerId) {
+        return new Response(JSON.stringify({ success: false, error: "Session or player not found" }), { status: 404, headers: cors });
+      }
+      const nextPlayers = { ...(sess.players || {}) };
+      delete nextPlayers[playerId];
+      const kickedIds = Array.from(new Set([...(Array.isArray(sess.kickedPlayerIds) ? sess.kickedPlayerIds : []), playerId]));
+      const nextSess = { ...sess, players: nextPlayers, kickedPlayerIds: kickedIds, updatedAt: nowTs };
+      const saved = await saveAndBroadcastKahootBundle({
+        ...existing,
+        kahootSessions: { ...(existing.kahootSessions || {}), [pin]: nextSess }
+      }, nowTs);
+      return new Response(JSON.stringify({ success: true, session: nextSess, sessions: saved.kahootSessions, version: edgeStateVersion }), { headers: cors });
+    });
+  }
+
+  if (path === "/api/kahoot/solo-scores" && method === "POST") {
+    return await enqueueWrite(async () => {
+      const b = await request.json().catch(() => ({}));
+      const rec = b?.record && typeof b.record === "object" ? b.record : b;
+      const nowTs = Date.now();
+      if (!rec?.quizId || !rec?.playerId) {
+        return new Response(JSON.stringify({ success: false, error: "Invalid score record" }), { status: 400, headers: cors });
+      }
+      const existing = await loadWorkerKahootBundle();
+      const merged = mergeWorkerKahootBundle(existing, { kahootSoloScores: [rec], updatedAt: nowTs }, nowTs);
+      const saved = await saveAndBroadcastKahootBundle(merged, nowTs);
+      return new Response(JSON.stringify({ success: true, soloScores: saved.kahootSoloScores, version: edgeStateVersion }), { headers: cors });
+    });
+  }
+
+  if (path === "/api/kahoot/question-bank" && method === "POST") {
+    return await enqueueWrite(async () => {
+      const b = await request.json().catch(() => ({}));
+      const item = b?.item && typeof b.item === "object" ? b.item : b;
+      const nowTs = Date.now();
+      if (!item?.id) {
+        return new Response(JSON.stringify({ success: false, error: "Invalid question bank item" }), { status: 400, headers: cors });
+      }
+      const existing = await loadWorkerKahootBundle();
+      const nextBank = [item, ...(existing.kahootQuestionBank || []).filter((q) => q && q.id !== item.id)];
+      const saved = await saveAndBroadcastKahootBundle({ ...existing, kahootQuestionBank: nextBank }, nowTs);
+      return new Response(JSON.stringify({ success: true, questionBank: saved.kahootQuestionBank, version: edgeStateVersion }), { headers: cors });
+    });
+  }
+
+  if (path.startsWith("/api/kahoot/question-bank/") && method === "DELETE") {
+    return await enqueueWrite(async () => {
+      const qId = decodeURIComponent(path.replace("/api/kahoot/question-bank/", "").split("/")[0]).trim();
+      const nowTs = Date.now();
+      const existing = await loadWorkerKahootBundle();
+      const nextBank = (existing.kahootQuestionBank || []).filter((q) => q && q.id !== qId);
+      const saved = await saveAndBroadcastKahootBundle({ ...existing, kahootQuestionBank: nextBank }, nowTs);
+      return new Response(JSON.stringify({ success: true, questionBank: saved.kahootQuestionBank, version: edgeStateVersion }), { headers: cors });
     });
   }
 

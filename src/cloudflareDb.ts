@@ -1210,6 +1210,8 @@ export function forceReconnectCloudflareRealtime(): void {
   connectCloudflareRealtime();
 }
 
+const pendingRealtimeMessages: string[] = [];
+
 export function pingAndVerifyCloudflareRealtime(): void {
   if (typeof window === 'undefined' || typeof WebSocket === 'undefined') return;
   if (!cfWs || cfWs.readyState !== WebSocket.OPEN) {
@@ -1230,11 +1232,12 @@ export function pingAndVerifyCloudflareRealtime(): void {
       // iOS Safari killed TCP socket while suspended leaving WebSocket stuck OPEN -> force clean reconnect
       forceReconnectCloudflareRealtime();
     }
-  }, 2000);
+  }, 1500);
 }
 
 export function connectCloudflareRealtime(): void {
   if (typeof window === 'undefined' || typeof WebSocket === 'undefined') return;
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
   if (cfWs && (cfWs.readyState === WebSocket.OPEN || cfWs.readyState === WebSocket.CONNECTING)) {
     return;
   }
@@ -1254,6 +1257,13 @@ export function connectCloudflareRealtime(): void {
           role: 'leader'
         }));
       } catch {}
+      // Flush any messages queued while iOS Safari was reconnecting
+      while (pendingRealtimeMessages.length > 0 && ws.readyState === WebSocket.OPEN) {
+        const queued = pendingRealtimeMessages.shift();
+        if (queued) {
+          try { ws.send(queued); } catch {}
+        }
+      }
       cfListeners.forEach((cb) => {
         try { cb({ type: 'ws_reconnected', at: Date.now() }); } catch {}
       });
@@ -1279,7 +1289,9 @@ export function connectCloudflareRealtime(): void {
         cfWs = null;
       }
       if (cfReconnectTimer) clearTimeout(cfReconnectTimer);
-      cfReconnectTimer = setTimeout(() => connectCloudflareRealtime(), 2500);
+      // Avoid spinning reconnect timers while tab is suspended in background on iOS
+      if (typeof document !== 'undefined' && document.hidden) return;
+      cfReconnectTimer = setTimeout(() => connectCloudflareRealtime(), 2000);
     };
 
     ws.onerror = () => {
@@ -1291,7 +1303,7 @@ export function connectCloudflareRealtime(): void {
       cfPingInterval = setInterval(() => {
         if (typeof document !== 'undefined' && document.hidden) return;
         pingAndVerifyCloudflareRealtime();
-      }, 20000);
+      }, 18000);
     }
   } catch {}
 }
@@ -1306,16 +1318,23 @@ export function subscribeCloudflareRealtime(cb: RealtimeCallback): () => void {
 
 export function broadcastCloudflareRealtime(payload: Record<string, any>): void {
   if (typeof window === 'undefined') return;
+  const serialized = JSON.stringify({
+    ...payload,
+    type: payload.type || 'd1_mutation',
+    timestamp: Date.now()
+  });
   connectCloudflareRealtime();
   if (cfWs && cfWs.readyState === WebSocket.OPEN) {
     try {
-      cfWs.send(JSON.stringify({
-        ...payload,
-        type: payload.type || 'd1_mutation',
-        timestamp: Date.now()
-      }));
+      cfWs.send(serialized);
+      return;
     } catch {}
   }
+  // Queue briefly so iPhone/mobile wake-up broadcasts are never silently dropped
+  if (pendingRealtimeMessages.length >= 12) {
+    pendingRealtimeMessages.shift();
+  }
+  pendingRealtimeMessages.push(serialized);
 }
 
 // ==========================================
@@ -1699,14 +1718,42 @@ export function fetchD1PhotoLazy(memberId: string): void {
     });
 }
 
+export function flushPendingCloudflareSlices(): void {
+  if (pendingSlicePayloads.size === 0) return;
+  for (const [sliceKey, serialized] of Array.from(pendingSlicePayloads.entries())) {
+    if (pendingSliceDebounceTimers.has(sliceKey)) {
+      clearTimeout(pendingSliceDebounceTimers.get(sliceKey));
+      pendingSliceDebounceTimers.delete(sliceKey);
+    }
+    pendingSlicePayloads.delete(sliceKey);
+    try {
+      const reqBody = JSON.stringify({ title: `D1_STATE:${sliceKey}`, body: serialized });
+      fetch(getCloudflareApiUrl('/api/announcements-add'), {
+        method: 'POST',
+        mode: 'cors',
+        keepalive: reqBody.length < 60000,
+        headers: { 'Content-Type': 'application/json' },
+        body: reqBody
+      }).catch(() => {});
+    } catch {}
+  }
+}
+
 export async function pushStateSliceToCloudflareD1(
   sliceKey: string,
   data: any,
   allowExplicitShrink = false
 ): Promise<boolean> {
   try {
-    // Allow critical compact slices immediately even if initialFetchCompleted is still warming up
-    const immediateSlices = new Set(['attendance_session', 'special_assignments', 'meeting_holidays']);
+    // Allow critical compact slices immediately even if initialFetchCompleted is still warming up (crucial for iPhone cold-starts)
+    const immediateSlices = new Set([
+      'attendance_session',
+      'special_assignments',
+      'meeting_holidays',
+      'events_bundle',
+      'kahoot_bundle',
+      'announcements'
+    ]);
     if (!initialFetchCompleted && !immediateSlices.has(sliceKey)) {
       return false;
     }
@@ -1724,17 +1771,25 @@ export async function pushStateSliceToCloudflareD1(
 
     const serialized = typeof data === 'string' ? data : JSON.stringify(data);
 
-    // Immediate zero-debounce dispatch for critical slices (attendance_session & special_assignments) so mobile/iPhone never loses edits on app switch
-    if (sliceKey === 'attendance_session' || sliceKey === 'special_assignments') {
+    // Immediate zero-debounce dispatch for critical interactive slices so iOS Safari never drops writes on app switch
+    const zeroDebounceSlices = new Set([
+      'attendance_session',
+      'special_assignments',
+      'events_bundle',
+      'kahoot_bundle'
+    ]);
+    if (zeroDebounceSlices.has(sliceKey)) {
       try {
+        const reqBody = JSON.stringify({
+          title: `D1_STATE:${sliceKey}`,
+          body: serialized
+        });
         const res = await fetch(getCloudflareApiUrl('/api/announcements-add'), {
           method: 'POST',
           mode: 'cors',
+          keepalive: reqBody.length < 60000,
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            title: `D1_STATE:${sliceKey}`,
-            body: serialized
-          })
+          body: reqBody
         });
         if (res.ok) {
           try {
@@ -4973,6 +5028,9 @@ export async function fetchFullStateFromCloudflareD1(force = false): Promise<Rec
               });
             }
             Object.assign(assembled, evB);
+            if (evB.updatedAt) {
+              assembled.eventsUpdatedAt = Number(evB.updatedAt);
+            }
           }
         } catch {}
       }
@@ -4980,7 +5038,12 @@ export async function fetchFullStateFromCloudflareD1(force = false): Promise<Rec
       if (slices.kahoot_bundle) {
         try {
           const khB = JSON.parse(slices.kahoot_bundle.raw);
-          Object.assign(assembled, khB);
+          if (khB && typeof khB === 'object') {
+            Object.assign(assembled, khB);
+            if (khB.updatedAt) {
+              assembled.kahootUpdatedAt = Number(khB.updatedAt);
+            }
+          }
         } catch {}
       }
 
@@ -4991,7 +5054,27 @@ export async function fetchFullStateFromCloudflareD1(force = false): Promise<Rec
           if (Array.isArray(sysB?.attendance)) {
             sysBundleAttendance.push(...sysB.attendance);
           }
-          const { deletedRegistrantIds: sysDelIds, ...cleanSysB } = sysB || {};
+          // Strip dedicated slice fields from system_bundle so it can NEVER clobber events_bundle or kahoot_bundle
+          const {
+            deletedRegistrantIds: sysDelIds,
+            communityEvents: _sEv,
+            deletedEventIds: _sDelEv,
+            eventGroups: _sGr,
+            eventRegistrations: _sReg,
+            eventPayments: _sPay,
+            eventBuses: _sBus,
+            eventAttendances: _sAtt,
+            eventAuditLogs: _sLog,
+            eventStaffAssignments: _sStf,
+            eventsUpdatedAt: _sEvTs,
+            kahootQuizzes: _sKq,
+            deletedKahootQuizIds: _sDelKq,
+            kahootSessions: _sKs,
+            kahootSoloScores: _sKss,
+            kahootQuestionBank: _sKqb,
+            kahootUpdatedAt: _sKhTs,
+            ...cleanSysB
+          } = sysB || {};
           Object.assign(assembled, cleanSysB);
           if (Array.isArray(sysDelIds)) {
             sysDelIds.forEach((delId: any) => {
@@ -5070,6 +5153,15 @@ export async function fetchFullStateFromCloudflareD1(force = false): Promise<Rec
         try {
           const saB = JSON.parse(slices.special_assignments.raw);
           if (saB && typeof saB === 'object') {
+            if (Array.isArray(saB.deletedAssignmentIds)) {
+              assembled.deletedAssignmentIds = Array.from(new Set([
+                ...(Array.isArray(assembled.deletedAssignmentIds) ? assembled.deletedAssignmentIds.map(String) : []),
+                ...saB.deletedAssignmentIds.map(String)
+              ]));
+            }
+            const delAsgnSet = new Set<string>(
+              Array.isArray(assembled.deletedAssignmentIds) ? assembled.deletedAssignmentIds.map(String) : []
+            );
             const saModeTs = Number(saB.visitationModeUpdatedAt || 0);
             const sysModeTs = Number(assembled.visitationModeUpdatedAt || 0);
             if ((saB.visitationMode === 'general' || saB.visitationMode === 'special') && saModeTs >= sysModeTs) {
@@ -5078,21 +5170,42 @@ export async function fetchFullStateFromCloudflareD1(force = false): Promise<Rec
             }
             const saAsgnTs = Number(saB.assignmentsUpdatedAt || slices.special_assignments.ts || 0);
             const sysAsgnTs = Number(assembled.assignmentsUpdatedAt || 0);
-            if (Array.isArray(saB.assignments) && (!Array.isArray(assembled.assignments) || saAsgnTs >= sysAsgnTs)) {
-              assembled.assignments = saB.assignments;
-              assembled.assignmentsUpdatedAt = saAsgnTs;
+            const saCleanList = Array.isArray(saB.assignments)
+              ? saB.assignments.filter((a: any) => a && a.id && !delAsgnSet.has(String(a.id)))
+              : null;
+            const sysCleanList = Array.isArray(assembled.assignments)
+              ? assembled.assignments.filter((a: any) => a && a.id && !delAsgnSet.has(String(a.id)))
+              : [];
+
+            if (saCleanList !== null) {
+              const shouldPreferSa =
+                saAsgnTs > sysAsgnTs ||
+                (saAsgnTs === sysAsgnTs && saCleanList.length >= sysCleanList.length) ||
+                (sysCleanList.length === 0 && saCleanList.length > 0 && assembled.visitationMode !== 'general');
+              if (shouldPreferSa) {
+                assembled.assignments = saCleanList;
+                assembled.assignmentsUpdatedAt = Math.max(saAsgnTs, sysAsgnTs);
+              } else {
+                assembled.assignments = sysCleanList;
+              }
+            } else {
+              assembled.assignments = sysCleanList;
             }
+
+            if (
+              Array.isArray(assembled.assignments) &&
+              assembled.assignments.length > 0 &&
+              assembled.visitationMode === 'general' &&
+              Number(assembled.assignmentsUpdatedAt || 0) >= Number(assembled.visitationModeUpdatedAt || 0)
+            ) {
+              assembled.visitationMode = 'special';
+            }
+
             if (saB.specialVisitedMembers && typeof saB.specialVisitedMembers === 'object') {
               assembled.specialVisitedMembers = {
                 ...(assembled.specialVisitedMembers && typeof assembled.specialVisitedMembers === 'object' ? assembled.specialVisitedMembers : {}),
                 ...saB.specialVisitedMembers
               };
-            }
-            if (Array.isArray(saB.deletedAssignmentIds)) {
-              assembled.deletedAssignmentIds = Array.from(new Set([
-                ...(Array.isArray(assembled.deletedAssignmentIds) ? assembled.deletedAssignmentIds : []),
-                ...saB.deletedAssignmentIds
-              ]));
             }
           }
         } catch {}
@@ -5431,7 +5544,7 @@ export async function syncEventsBundleToCloudflareD1(eventsPayload: Record<strin
     const bundle = {
       ...eventsPayload,
       communityEvents: lightEvents,
-      updatedAt: Date.now()
+      updatedAt: Math.max(Number(eventsPayload.updatedAt || 0), Date.now())
     };
 
     broadcastCloudflareRealtime({
@@ -5439,7 +5552,67 @@ export async function syncEventsBundleToCloudflareD1(eventsPayload: Record<strin
       payload: bundle
     });
 
+    // Primary authoritative route on Cloudflare Worker (atomic enqueueWrite + D1/KV + WS broadcast)
+    try {
+      const reqBody = JSON.stringify(bundle);
+      const res = await fetch(getCloudflareApiUrl('/api/community-events/sync'), {
+        method: 'POST',
+        mode: 'cors',
+        keepalive: reqBody.length < 60000,
+        headers: { 'Content-Type': 'application/json' },
+        body: reqBody
+      });
+      if (res.ok) {
+        try {
+          const json = await res.json();
+          if (json && json.version) {
+            lastSyncedEdgeVersion = Number(json.version);
+          }
+        } catch {}
+        return true;
+      }
+    } catch {}
+
     return await pushStateSliceToCloudflareD1('events_bundle', bundle);
+  } catch {
+    return false;
+  }
+}
+
+export async function syncKahootBundleToCloudflareD1(kahootPayload: Record<string, any>): Promise<boolean> {
+  try {
+    const bundle = {
+      ...kahootPayload,
+      updatedAt: Math.max(Number(kahootPayload.updatedAt || 0), Date.now())
+    };
+
+    broadcastCloudflareRealtime({
+      type: 'kahoot_bundle_sync',
+      payload: bundle
+    });
+
+    // Primary authoritative route on Cloudflare Worker (atomic enqueueWrite + D1/KV + WS broadcast)
+    try {
+      const reqBody = JSON.stringify(bundle);
+      const res = await fetch(getCloudflareApiUrl('/api/kahoot/sync'), {
+        method: 'POST',
+        mode: 'cors',
+        keepalive: reqBody.length < 60000,
+        headers: { 'Content-Type': 'application/json' },
+        body: reqBody
+      });
+      if (res.ok) {
+        try {
+          const json = await res.json();
+          if (json && json.version) {
+            lastSyncedEdgeVersion = Number(json.version);
+          }
+        } catch {}
+        return true;
+      }
+    } catch {}
+
+    return await pushStateSliceToCloudflareD1('kahoot_bundle', bundle);
   } catch {
     return false;
   }
@@ -5875,3 +6048,51 @@ export async function safeCloudflareDelete(tableName: string, id: string): Promi
     return false;
   }
 }
+
+let inFlightSpecialVisitationFetch: Promise<any | null> | null = null;
+
+/**
+ * Lightweight (~2KB) direct Cloudflare Worker fetch for Special Visitation assignments & mode.
+ * Deduplicates concurrent calls so dashboards never spam heavy full-state downloads.
+ */
+export async function fetchSpecialVisitationFromCloudflare(): Promise<{
+  assignments: any[];
+  specialVisitedMembers: Record<string, any>;
+  deletedAssignmentIds: string[];
+  mode: 'general' | 'special';
+  updatedAt: number;
+  modeUpdatedAt: number;
+} | null> {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) return null;
+  if (inFlightSpecialVisitationFetch) return inFlightSpecialVisitationFetch;
+  inFlightSpecialVisitationFetch = (async () => {
+    try {
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 7000);
+      const res = await fetch(getCloudflareApiUrl('/api/assignments', true), {
+        method: 'GET',
+        mode: 'cors',
+        cache: 'no-store',
+        signal: controller.signal
+      });
+      clearTimeout(timeout);
+      if (!res.ok) return null;
+      const body = await res.json();
+      if (!body || body.success === false) return null;
+      return {
+        assignments: Array.isArray(body.assignments) ? body.assignments : [],
+        specialVisitedMembers: body.specialVisitedMembers && typeof body.specialVisitedMembers === 'object' ? body.specialVisitedMembers : {},
+        deletedAssignmentIds: Array.isArray(body.deletedAssignmentIds) ? body.deletedAssignmentIds.map(String) : [],
+        mode: body.mode === 'special' ? 'special' : 'general',
+        updatedAt: Number(body.updatedAt || 0),
+        modeUpdatedAt: Number(body.modeUpdatedAt || 0)
+      };
+    } catch {
+      return null;
+    } finally {
+      inFlightSpecialVisitationFetch = null;
+    }
+  })();
+  return inFlightSpecialVisitationFetch;
+}
+

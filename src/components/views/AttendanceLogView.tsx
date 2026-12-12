@@ -358,7 +358,7 @@ export const AttendanceLogView: React.FC<AttendanceLogViewProps> = ({
 
     // 3. Synthesize from active Friday stamps map (ONLY when resolved to a real member — never orphaned TY-code or 'مخدوم حاضر' ghosts!)
     try {
-      const stampsMap = storageService.getFridayStampsMap();
+      const stampsMap = storageService.getFridayStampsMap() as Record<string, { stamped?: boolean; updatedAt?: number | string }>;
       Object.entries(stampsMap || {}).forEach(([stampKey, state]) => {
         if (!state || !state.stamped) return;
         const sepIdx = stampKey.lastIndexOf('_');

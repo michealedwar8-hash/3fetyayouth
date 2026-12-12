@@ -2,7 +2,7 @@ import React, { useState, useEffect, useRef, useMemo } from 'react';
 import { Html5Qrcode, Html5QrcodeSupportedFormats } from 'html5-qrcode';
 import { Registrant, AttendanceRecord, UserRole } from '../../types';
 import { storageService, playAttendanceBeep, getFridaysForMonth } from '../../services/storageService';
-import { lookupMemberLiveFromCloudflare, getBaseMemberId } from '../../cloudflareDb';
+import { lookupMemberLiveFromCloudflare, getBaseMemberId, isCloudflareRealtimeConnected } from '../../cloudflareDb';
 import { 
   Camera, 
   CameraOff, 
@@ -173,13 +173,20 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
 
     storageService.fetchLatestAttendanceSession().then(syncSessionState).catch(() => {});
 
-    let pollCount = 0;
+    let lastSessionPollAt = Date.now();
+    let lastFullPollAt = Date.now();
     const livePoll = setInterval(() => {
       if (typeof document !== 'undefined' && document.hidden) return;
-      pollCount += 1;
-      storageService.fetchLatestAttendanceSession().then(syncSessionState).catch(() => {});
-      // WebSockets already push new registrations in 0ms; poll full state every 10s as backup without stuttering camera
-      if (pollCount % 2 === 0) {
+      const now = Date.now();
+      const wsLive = isCloudflareRealtimeConnected();
+      const sessionGap = wsLive ? 12000 : 5000;
+      const fullGap = wsLive ? 30000 : 10000;
+      if (now - lastSessionPollAt >= sessionGap) {
+        lastSessionPollAt = now;
+        storageService.fetchLatestAttendanceSession().then(syncSessionState).catch(() => {});
+      }
+      if (now - lastFullPollAt >= fullGap) {
+        lastFullPollAt = now;
         storageService.fetchLatestServerData(false).catch(() => {});
       }
     }, 5000);

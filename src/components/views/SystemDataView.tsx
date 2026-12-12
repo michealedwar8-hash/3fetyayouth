@@ -1,4 +1,4 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect } from 'react';
 import { Registrant, AdminPermissions, UserRole, BlockedUser, getMemberGender } from '../../types';
 import { exportToCSV, storageService, isUserCommunityOwner, DEFAULT_ADMIN_PERMISSIONS, ROLE_PERMISSIONS, normalizeArabicNameForComparison, normalizeMember, filterOutDeletedAndGhosts, deduplicateAndMergeMembers, ensureUniqueSingleCardPerMember } from '../../services/storageService';
 import { EditMemberModal } from '../EditMemberModal';
@@ -106,8 +106,14 @@ export const SystemDataView: React.FC<SystemDataViewProps> = ({
   const [actionNotification, setActionNotification] = useState<string | null>(null);
   const [isProcessingAction, setIsProcessingAction] = useState(false);
 
-  // Blocked users list
-  const blockedUsersList = storageService.getBlockedUsers();
+  // Blocked users list (live-subscribed without re-parsing on every render)
+  const [blockedUsersList, setBlockedUsersList] = useState<BlockedUser[]>(() => storageService.getBlockedUsers());
+  useEffect(() => {
+    const unsub = storageService.subscribe(() => {
+      setBlockedUsersList(storageService.getBlockedUsers());
+    });
+    return unsub;
+  }, []);
 
   // Filter logic (memoized in O(N) over already-clean registrants to avoid re-running deduplicateAndMergeMembers on every keystroke)
   const normalizedRegistrants: Registrant[] = useMemo(() => {
@@ -155,16 +161,19 @@ export const SystemDataView: React.FC<SystemDataViewProps> = ({
     });
   }, [normalizedRegistrants, searchQuery, statusFilter]);
 
-  const filteredBlocked = blockedUsersList.filter(b => {
-    if (!b) return false;
+  const filteredBlocked = useMemo(() => {
     const q = searchQuery.toLowerCase().trim();
-    return (
-      (b.fullName || '').toLowerCase().includes(q) ||
-      (b.phone || '').includes(q) ||
-      (b.whatsapp || '').includes(q) ||
-      (b.reason && b.reason.toLowerCase().includes(q))
-    );
-  });
+    return blockedUsersList.filter(b => {
+      if (!b) return false;
+      if (!q) return true;
+      return (
+        (b.fullName || '').toLowerCase().includes(q) ||
+        (b.phone || '').includes(q) ||
+        (b.whatsapp || '').includes(q) ||
+        Boolean(b.reason && b.reason.toLowerCase().includes(q))
+      );
+    });
+  }, [blockedUsersList, searchQuery]);
 
   const handleOpenPermissionsModal = (user: Registrant) => {
     if (isTargetOwner(user)) return;

@@ -5,6 +5,7 @@ import {
   formatServantDisplayName,
 } from '../services/storageService';
 import { oneSignalService } from '../services/oneSignalService';
+import { isCloudflareRealtimeConnected } from '../cloudflareDb';
 import { Announcement, Registrant, UserRole } from '../types';
 import { Bell, CheckCircle2, Maximize2, X } from 'lucide-react';
 
@@ -100,15 +101,29 @@ export const MemberAnnouncements: React.FC<MemberAnnouncementsProps> = ({
       }
     });
 
-    const pollTimer = setInterval(() => {
-      storageService
-        .fetchLiveAnnouncementsFromCloud()
-        .then(() => loadAnnouncements(true))
-        .catch(() => {});
-    }, 1500);
+    let disposed = false;
+    let pollTimer: ReturnType<typeof setTimeout> | null = null;
+    const scheduleNext = () => {
+      if (disposed) return;
+      const delayMs = isCloudflareRealtimeConnected() ? 15000 : 6000;
+      pollTimer = setTimeout(() => {
+        if (disposed) return;
+        if (typeof document === 'undefined' || !document.hidden) {
+          storageService
+            .fetchLiveAnnouncementsFromCloud()
+            .then(() => {
+              if (!disposed) loadAnnouncements(true);
+            })
+            .catch(() => {});
+        }
+        scheduleNext();
+      }, delayMs);
+    };
+    scheduleNext();
 
     return () => {
-      clearInterval(pollTimer);
+      disposed = true;
+      if (pollTimer) clearTimeout(pollTimer);
       unsub();
       unsubPush();
     };

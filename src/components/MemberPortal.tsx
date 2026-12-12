@@ -136,14 +136,36 @@ export const MemberPortal: React.FC<MemberPortalProps> = ({
   });
   const [hasActiveCompetition, setHasActiveCompetition] = useState<boolean>(() => storageService.hasActiveKahootCompetition());
   const [nowTick, setNowTick] = useState<number>(() => Date.now());
+  const [eventsVersion, setEventsVersion] = useState<number>(0);
 
   useEffect(() => {
     const tickInterval = setInterval(() => {
+      if (typeof document !== 'undefined' && document.hidden) return;
       setNowTick(Date.now());
-      setHasActiveCompetition(storageService.hasActiveKahootCompetition());
-    }, 5000);
-    return () => clearInterval(tickInterval);
+      const nextActive = storageService.hasActiveKahootCompetition();
+      setHasActiveCompetition(prev => (prev === nextActive ? prev : nextActive));
+    }, 30000);
+    const handleStorageUpdated = () => {
+      setEventsVersion(v => v + 1);
+    };
+    window.addEventListener('storage_updated', handleStorageUpdated);
+    return () => {
+      clearInterval(tickInterval);
+      window.removeEventListener('storage_updated', handleStorageUpdated);
+    };
   }, []);
+
+  const visibleMemberEvents = useMemo(() => {
+    const allEvs = getAllEvents().filter((ev) => isEventVisibleToMembers(ev, nowTick).visible);
+    return allEvs.map((ev) => {
+      const enriched = getEnrichedEventRegistrations(ev.id);
+      const myReg = enriched.find(
+        (r) => r.memberId === currentMember.id && r.registrationStatus !== 'cancelled'
+      );
+      const availability = evaluateEventRegistrationAvailability(ev);
+      return { ev, myReg, availability };
+    });
+  }, [currentMember.id, nowTick, eventsVersion]);
 
   useEffect(() => {
     const updateUnread = () => {
@@ -180,6 +202,7 @@ export const MemberPortal: React.FC<MemberPortalProps> = ({
     const unsub = storageService.subscribe(() => {
       updateUnread();
       checkActiveComp();
+      setEventsVersion(v => v + 1);
 
       const baseCurrId = getBaseMemberId(currentMember.id);
 
@@ -998,11 +1021,7 @@ export const MemberPortal: React.FC<MemberPortalProps> = ({
         </div>
 
         {/* Open Trips, Spiritual Days & Conferences + Member's Active Bookings */}
-        {(() => {
-          const allEvs = getAllEvents().filter((ev) => isEventVisibleToMembers(ev, nowTick).visible);
-          if (allEvs.length === 0) return null;
-
-          return (
+        {visibleMemberEvents.length > 0 && (
             <div className="no-print bg-slate-900 border border-slate-800 rounded-3xl p-5 text-white space-y-4 shadow-md">
               <div className="flex items-center justify-between">
                 <div className="flex items-center gap-2.5">
@@ -1021,13 +1040,7 @@ export const MemberPortal: React.FC<MemberPortalProps> = ({
               </div>
 
               <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
-                {allEvs.map((ev) => {
-                  const enriched = getEnrichedEventRegistrations(ev.id);
-                  const myReg = enriched.find(
-                    (r) => r.memberId === currentMember.id && r.registrationStatus !== 'cancelled'
-                  );
-                  const availability = evaluateEventRegistrationAvailability(ev);
-
+                {visibleMemberEvents.map(({ ev, myReg, availability }) => {
                   return (
                     <div
                       key={ev.id}
@@ -1181,8 +1194,7 @@ export const MemberPortal: React.FC<MemberPortalProps> = ({
                 })}
               </div>
             </div>
-          );
-        })()}
+        )}
 
         {/* Challenge Progress Banner (From the Video: 4 Fridays & Gift!) */}
         <div className="no-print bg-gradient-to-r from-emerald-600 via-teal-700 to-emerald-800 rounded-3xl p-6 text-white shadow-md relative overflow-hidden">

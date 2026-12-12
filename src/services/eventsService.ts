@@ -36,7 +36,7 @@ import {
   safeStorage,
   storageService
 } from './storageService';
-import { syncEventsBundleToCloudflareD1 } from '../cloudflareDb';
+import { syncEventsBundleToCloudflareD1, isSameOriginCloudflareWorkerHost } from '../cloudflareDb';
 
 export const EVENT_TYPE_LABELS: Record<EventType, { label: string; icon: string; badgeClass: string }> = {
   trip: { label: 'رحلة (Trip)', icon: '🚌', badgeClass: 'bg-blue-100 text-blue-800 border-blue-200' },
@@ -146,12 +146,23 @@ export interface EventAvailabilityEvaluation {
   remainingSeats: number;
 }
 
+const jsonArrayReadCache = new Map<string, { raw: string; parsed: any[] }>();
+
 function readJsonArray<T>(key: string): T[] {
   const raw = safeStorage.getItem(key);
-  if (!raw) return [];
+  if (!raw) {
+    jsonArrayReadCache.delete(key);
+    return [];
+  }
+  const cached = jsonArrayReadCache.get(key);
+  if (cached && cached.raw === raw) {
+    return cached.parsed as T[];
+  }
   try {
     const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? parsed : [];
+    const list = Array.isArray(parsed) ? parsed : [];
+    jsonArrayReadCache.set(key, { raw, parsed: list });
+    return list as T[];
   } catch {
     return [];
   }
@@ -159,11 +170,14 @@ function readJsonArray<T>(key: string): T[] {
 
 function writeJsonArray<T>(key: string, items: T[]): void {
   markEventsMutated();
-  safeStorage.setItem(key, JSON.stringify(items));
+  const serialized = JSON.stringify(items);
+  jsonArrayReadCache.set(key, { raw: serialized, parsed: items });
+  safeStorage.setItem(key, serialized);
 }
 
 function pushEventsStateToServerAndCloud(actorUserId?: string): void {
   markEventsMutated();
+  const nowTs = Date.now();
   const payload = {
     actorUserId,
     communityEvents: readJsonArray<CommunityEvent>(COMMUNITY_EVENTS_STORAGE_KEY),
@@ -174,17 +188,22 @@ function pushEventsStateToServerAndCloud(actorUserId?: string): void {
     eventBuses: readJsonArray<EventBus>(EVENT_BUSES_STORAGE_KEY),
     eventAttendances: readJsonArray<EventAttendance>(EVENT_ATTENDANCES_STORAGE_KEY),
     eventAuditLogs: readJsonArray<EventAuditLog>(EVENT_AUDIT_LOGS_STORAGE_KEY),
-    eventStaffAssignments: readJsonArray<EventStaffAssignment>(EVENT_STAFF_ASSIGNMENTS_STORAGE_KEY)
+    eventStaffAssignments: readJsonArray<EventStaffAssignment>(EVENT_STAFF_ASSIGNMENTS_STORAGE_KEY),
+    updatedAt: nowTs
   };
 
-  fetch('/api/community-events/sync', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(payload)
-  }).catch(() => {});
-
+  // Authoritative Cloudflare D1/KV + WebSocket realtime broadcast (zero-debounce + iOS keepalive)
   syncEventsBundleToCloudflareD1(payload).catch(() => {});
-  storageService.syncSystemState().catch(() => {});
+
+  // Mirror to local Express backend ONLY when running on local dev/preview (not on Cloudflare Worker host)
+  if (!isSameOriginCloudflareWorkerHost()) {
+    fetch('/api/community-events/sync', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    }).catch(() => {});
+  }
+
   storageService.notifyUpdate();
 }
 

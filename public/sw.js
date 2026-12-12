@@ -2,7 +2,7 @@
 // Official Service Worker for الثلاثة فتية - اجتماع الشباب السوداني (sw.js & OneSignalSDKWorker.js)
 // Enforces Network-Only (no-store) for all API & Cloudflare Database requests and instant auto-update on iOS & Android PWAs
 
-const SW_VERSION = "v35_authoritative_attendance_lock";
+const SW_VERSION = "v36_stable_realtime_ios_sync";
 const CACHE_NAME = `3fetya-pwa-${SW_VERSION}`;
 const OFFICIAL_NOTIFICATION_TITLE = "الثلاثة فتية - اجتماع الشباب السوداني";
 const DEFAULT_BADGE_URL = "/assets/aistudio/Code_Generated_Image_d41e281a.png";
@@ -76,8 +76,13 @@ self.addEventListener("fetch", (event) => {
     return;
   }
 
+  // Never intercept WebSocket upgrades (critical for iOS Safari & iOS PWA realtime stability)
+  if (url.pathname === "/ws") {
+    return;
+  }
+
   // Strictly Network-Only for any same-origin API route or our own Worker API
-  if (isOwnWorkerApi || url.pathname.startsWith("/api/") || url.pathname === "/ws") {
+  if (isOwnWorkerApi || url.pathname.startsWith("/api/")) {
     event.respondWith(
       fetch(req, { cache: "no-store" }).catch(() =>
         new Response(JSON.stringify({ success: false, offline: true, error: "Network unavailable" }), {

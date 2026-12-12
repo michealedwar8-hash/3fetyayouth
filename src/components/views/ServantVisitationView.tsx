@@ -84,18 +84,25 @@ export const ServantVisitationView: React.FC<ServantVisitationViewProps> = ({
     return storageService.getActiveVisitationMode();
   });
 
-  // Real-time synchronization for community visitation mode & special assignments (iPhone live sync)
+  // Real-time synchronization for community visitation mode & special assignments (lightweight ~2KB pull + guarded WS subscription)
+  const lastServantSyncSigRef = React.useRef<string>('');
   React.useEffect(() => {
-    storageService.fetchLatestServerData(true)
-      .then(() => {
-        setVisitationMode(storageService.getActiveVisitationMode());
+    const applyIfChanged = () => {
+      const nextMode = storageService.getActiveVisitationMode();
+      const nextSig = `${nextMode}::${JSON.stringify(storageService.getSpecialAssignments())}`;
+      if (nextSig !== lastServantSyncSigRef.current) {
+        lastServantSyncSigRef.current = nextSig;
+        setVisitationMode(nextMode);
         setSyncTick(t => t + 1);
-      })
+      }
+    };
+
+    storageService.fetchLiveSpecialAssignmentsFromCloud(false)
+      .then(() => applyIfChanged())
       .catch(() => {});
 
     const unsub = storageService.subscribe(() => {
-      setVisitationMode(storageService.getActiveVisitationMode());
-      setSyncTick(t => t + 1);
+      applyIfChanged();
     });
     return () => unsub();
   }, []);

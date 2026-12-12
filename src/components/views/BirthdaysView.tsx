@@ -50,8 +50,12 @@ export const BirthdaysView: React.FC<BirthdaysViewProps> = ({
 
   const [genderFilter, setGenderFilter] = useState<'matched' | 'all' | 'male' | 'female'>('matched');
 
-  // Automated System Tray Push Notifications check for today's birthdays
+  // Automated System Tray Push Notifications check for today's birthdays (throttled to avoid repeat runs on every sync)
+  const lastBirthdayCheckKeyRef = React.useRef<string>('');
   useEffect(() => {
+    const checkKey = `${registrants.length}_${currentUserRole}_${currentUserGender}`;
+    if (lastBirthdayCheckKeyRef.current === checkKey) return;
+    lastBirthdayCheckKeyRef.current = checkKey;
     oneSignalService.checkAndDispatchTodayBirthdayNotifications(registrants, {
       role: currentUserRole,
       gender: currentUserGender,
@@ -90,18 +94,15 @@ export const BirthdaysView: React.FC<BirthdaysViewProps> = ({
       }
       return true;
     });
-  }, [registrants, isGenderRestrictedRole, genderFilter, currentUserGender]);
+  }, [uniqueRegistrants, isGenderRestrictedRole, genderFilter, currentUserGender]);
 
   // Active dataset depending on category (Servant role strictly sees filteredMakhdomeen of their own gender)
   const effectiveCategory = isServantRole ? 'members' : activeCategory;
-  const activeDataset = effectiveCategory === 'servants' ? allServants : filteredMakhdomeen;
 
-  // Calculate the 3 Groups based on Cairo/Egypt timezone
-  const { today, recent, last } = storageService.getBirthdayGroups(activeDataset);
-
-  // Stats counters for quick tab badges
+  // Stats counters for quick tab badges (memoized once)
   const servantsGroups = useMemo(() => storageService.getBirthdayGroups(allServants), [allServants]);
   const makhdomeenGroups = useMemo(() => storageService.getBirthdayGroups(filteredMakhdomeen), [filteredMakhdomeen]);
+  const { today, recent, last } = effectiveCategory === 'servants' ? servantsGroups : makhdomeenGroups;
 
   // Trigger confetti for today's birthdays on button click
   const triggerBirthdayCheer = () => {
