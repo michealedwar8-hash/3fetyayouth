@@ -25,6 +25,7 @@ export interface LocalWhatsAppBulkPayload {
   users: LocalWhatsAppBulkUser[];
   template: string;
   countryCode: string;
+  sendContactCard?: boolean;
 }
 
 export interface LocalWhatsAppChangeNumberPayload {
@@ -469,6 +470,9 @@ export const localWhatsAppService = {
           users: cleanUsers,
           template: normalizedTemplate,
           countryCode: String(payload.countryCode || '249').trim() || '249',
+          ...(typeof payload.sendContactCard === 'boolean'
+            ? { sendContactCard: payload.sendContactCard }
+            : {}),
         }),
       },
       15000

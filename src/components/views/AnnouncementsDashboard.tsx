@@ -50,6 +50,22 @@ export type AnnouncementTemplateType =
   | 'specific_person'
   | 'custom';
 
+type WhatsAppNameFormat = 'first' | 'first_second' | 'full';
+
+function formatMemberNameForWhatsApp(
+  fullName: string,
+  mode: WhatsAppNameFormat
+): string {
+  const parts = String(fullName || '')
+    .trim()
+    .split(/\s+/)
+    .filter(Boolean);
+  if (parts.length === 0) return '';
+  if (mode === 'first') return parts[0];
+  if (mode === 'first_second') return parts.slice(0, 2).join(' ');
+  return parts.join(' ');
+}
+
 const WA_COUNTRY_OPTIONS = [
   { code: '249', name: 'السودان', flag: '🇸🇩', example: '912345678' },
   { code: '20', name: 'مصر', flag: '🇪🇬', example: '1012345678' },
@@ -65,7 +81,7 @@ function parsePhoneWithCountryCode(
   fallbackCode?: string
 ): { countryCode: '249' | '20'; localPhone: string } {
   const fallback = normalizeWaCountryCode(fallbackCode);
-  const digits = String(rawPhone || '').replace(/\D/g, '');
+  const digits = String(rawPhone || '').replace(/\D/g, '').replace(/^00/, '');
   if (!digits) return { countryCode: fallback, localPhone: '' };
   if (digits.startsWith('249') && digits.length >= 11) {
     return { countryCode: '249', localPhone: digits.slice(3) };
@@ -78,7 +94,7 @@ function parsePhoneWithCountryCode(
 
 function buildFullInternationalPhone(countryCode: string, localPhoneInput: string): string {
   const code = normalizeWaCountryCode(countryCode);
-  const digits = String(localPhoneInput || '').replace(/\D/g, '');
+  const digits = String(localPhoneInput || '').replace(/\D/g, '').replace(/^00/, '');
   if (!digits) return '';
   if (digits.startsWith(code) && digits.length >= code.length + 8) {
     return digits;
@@ -260,6 +276,8 @@ export const AnnouncementsDashboard: React.FC<AnnouncementsDashboardProps> = ({
   const [isCheckingWaStatus, setIsCheckingWaStatus] = useState(false);
   const [waServerError, setWaServerError] = useState<string | null>(null);
   const [isSendingWhatsApp, setIsSendingWhatsApp] = useState(false);
+  const [waNameFormat, setWaNameFormat] = useState<WhatsAppNameFormat>('first');
+  const [waSendContactCard, setWaSendContactCard] = useState<boolean>(false);
   const [waSendFeedback, setWaSendFeedback] = useState<{
     type: 'success' | 'error';
     message: string;
@@ -455,7 +473,7 @@ export const AnnouncementsDashboard: React.FC<AnnouncementsDashboardProps> = ({
     for (let i = 0; i < targetMembersList.length; i++) {
       const m = targetMembersList[i];
       if (!m) continue;
-      const name = String(m.fullName || '').trim();
+      const name = formatMemberNameForWhatsApp(m.fullName || '', waNameFormat);
       const rawPhone = String(m.whatsapp || m.phone || '').trim();
       const digitsOnly = rawPhone.replace(/\D/g, '');
       if (!name || digitsOnly.length < 7) continue;
@@ -464,7 +482,7 @@ export const AnnouncementsDashboard: React.FC<AnnouncementsDashboardProps> = ({
       list.push({ name, phone: rawPhone });
     }
     return list;
-  }, [targetMembersList]);
+  }, [targetMembersList, waNameFormat]);
 
   const currentViewerMember = useMemo(
     () =>
@@ -526,10 +544,14 @@ export const AnnouncementsDashboard: React.FC<AnnouncementsDashboardProps> = ({
     [content, previewSampleMember]
   );
 
+  const previewWhatsAppName = useMemo(
+    () => formatMemberNameForWhatsApp(previewSampleMember.fullName, waNameFormat),
+    [previewSampleMember.fullName, waNameFormat]
+  );
+
   const previewWhatsAppText = useMemo(() => {
-    const firstPersonName = previewSampleMember.fullName.trim();
-    return normalizedWhatsAppTemplate.replace(/\{name\}/gi, firstPersonName);
-  }, [normalizedWhatsAppTemplate, previewSampleMember.fullName]);
+    return normalizedWhatsAppTemplate.replace(/\{name\}/gi, previewWhatsAppName);
+  }, [normalizedWhatsAppTemplate, previewWhatsAppName]);
 
   const handleSelectTemplate = (tplId: AnnouncementTemplateType) => {
     setTemplateType(tplId);
@@ -587,6 +609,7 @@ export const AnnouncementsDashboard: React.FC<AnnouncementsDashboardProps> = ({
       users: targetWhatsAppUsers,
       template: normalizedWhatsAppTemplate,
       countryCode: countryCodeToUse,
+      sendContactCard: waSendContactCard,
     });
 
     setIsSendingWhatsApp(false);
@@ -596,7 +619,7 @@ export const AnnouncementsDashboard: React.FC<AnnouncementsDashboardProps> = ({
       const msg =
         targetAudience === 'specific_person' && selectedTargetMember
           ? `بدأ إرسال رسالة الواتساب الخاصة إلى ${selectedTargetMember.fullName} بنجاح عبر خادم الواتساب المحلي.`
-          : `بدأ إرسال الرسائل عبر واتساب في الخلفية بأمان إلى ${targetWhatsAppUsers.length} شخص مع الفاصل الزمني، وستصل بطاقة جهة الاتصال تلقائياً لأول مرة فقط.`;
+          : `بدأ إرسال الرسائل عبر واتساب في الخلفية بأمان إلى ${targetWhatsAppUsers.length} شخص مع الفاصل الزمني.`;
       setWaSendFeedback({ type: 'success', message: msg });
       setSuccessBanner(msg);
       setTimeout(() => setSuccessBanner(null), 8000);
@@ -1676,12 +1699,62 @@ export const AnnouncementsDashboard: React.FC<AnnouncementsDashboardProps> = ({
                   </div>
                 </div>
 
-                {/* WhatsApp message preview */}
-                <div className="bg-emerald-50/70 rounded-2xl p-3.5 border border-emerald-200/90 space-y-1.5">
-                  <div className="flex items-center justify-between gap-2 text-[11px] font-bold text-emerald-900">
+                {/* WhatsApp Name Format Selector & Message Preview */}
+                <div className="bg-emerald-50/70 rounded-2xl p-3.5 border border-emerald-200/90 space-y-2.5">
+                  <div className="space-y-1.5">
+                    <span className="text-[11px] font-black text-emerald-950 block">
+                      طريقة عرض اسم الشخص في رسالة الواتساب:
+                    </span>
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-1.5">
+                      {(
+                        [
+                          {
+                            id: 'first',
+                            label: 'الاسم الأول فقط',
+                            sample: formatMemberNameForWhatsApp(previewSampleMember.fullName, 'first'),
+                          },
+                          {
+                            id: 'first_second',
+                            label: 'الاسم الأول والثاني',
+                            sample: formatMemberNameForWhatsApp(previewSampleMember.fullName, 'first_second'),
+                          },
+                          {
+                            id: 'full',
+                            label: 'الاسم كامل (ثلاثي)',
+                            sample: formatMemberNameForWhatsApp(previewSampleMember.fullName, 'full'),
+                          },
+                        ] as const
+                      ).map((opt) => {
+                        const active = waNameFormat === opt.id;
+                        return (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            onClick={() => setWaNameFormat(opt.id)}
+                            className={`px-2.5 py-2 rounded-xl border text-right transition cursor-pointer ${
+                              active
+                                ? 'bg-emerald-600 text-white border-emerald-700 shadow-2xs font-black'
+                                : 'bg-white hover:bg-emerald-50 text-slate-700 border-emerald-200/90 font-bold'
+                            }`}
+                          >
+                            <span className="block text-[11px]">{opt.label}</span>
+                            <span
+                              className={`block text-[10px] truncate mt-0.5 ${
+                                active ? 'text-emerald-100' : 'text-slate-500'
+                              }`}
+                            >
+                              مثال: {opt.sample || 'مارك'}
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  <div className="flex items-center justify-between gap-2 text-[11px] font-bold text-emerald-900 pt-1">
                     <span className="inline-flex items-center gap-1.5">
                       <MessageCircle className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
-                      <span>معاينة رسالة الواتساب (تصل لـ {previewSampleMember.fullName}):</span>
+                      <span>معاينة رسالة الواتساب (تصل لـ {previewWhatsAppName || previewSampleMember.fullName}):</span>
                     </span>
                     {waStatus?.connected ? (
                       <span className="text-emerald-700 font-bold">
@@ -1694,6 +1767,16 @@ export const AnnouncementsDashboard: React.FC<AnnouncementsDashboardProps> = ({
                   <p className="text-xs sm:text-sm text-emerald-950 font-semibold leading-relaxed whitespace-pre-wrap bg-white/80 rounded-xl p-2.5 border border-emerald-200/70">
                     {previewWhatsAppText || '—'}
                   </p>
+
+                  <label className="flex items-center gap-2 pt-1 text-[11px] font-bold text-emerald-900 cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      checked={waSendContactCard}
+                      onChange={(e) => setWaSendContactCard(e.target.checked)}
+                      className="w-3.5 h-3.5 accent-emerald-600 rounded"
+                    />
+                    <span>إرسال بطاقة جهة اتصال (vCard) مع الرسالة الأولى (اختياري حسب إعداد الخادم المحلي)</span>
+                  </label>
                 </div>
               </div>
 
