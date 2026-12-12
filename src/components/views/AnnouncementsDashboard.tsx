@@ -294,6 +294,7 @@ export const AnnouncementsDashboard: React.FC<AnnouncementsDashboardProps> = ({
   const [title, setTitle] = useState(ANNOUNCEMENT_TEMPLATES[0].title);
   const [content, setContent] = useState(ANNOUNCEMENT_TEMPLATES[0].content);
   const [imageUrl, setImageUrl] = useState('');
+  const [waHdImageUrl, setWaHdImageUrl] = useState('');
   const [isCompressingImage, setIsCompressingImage] = useState(false);
   const [targetAudience, setTargetAudience] =
     useState<AnnouncementTargetAudience>('all');
@@ -645,7 +646,7 @@ export const AnnouncementsDashboard: React.FC<AnnouncementsDashboardProps> = ({
     const countryCodeToUse =
       waStatus.settings.countryCode?.trim() || waCountryCode.trim() || '249';
 
-    const trimmedImage = imageUrl && imageUrl.trim() !== '' ? imageUrl.trim() : undefined;
+    const trimmedImage = (waHdImageUrl || imageUrl || '').trim() || undefined;
 
     const res = await localWhatsAppService.sendBulk({
       users: targetWhatsAppUsers,
@@ -655,7 +656,7 @@ export const AnnouncementsDashboard: React.FC<AnnouncementsDashboardProps> = ({
       imageUrl: trimmedImage,
       compressImageForBudget: trimmedImage?.startsWith('data:image/')
         ? (maxDataUrlChars: number) =>
-            compressImageDataUrl(trimmedImage, 760, 0.76, maxDataUrlChars)
+            compressImageDataUrl(trimmedImage, 1280, 0.85, maxDataUrlChars)
         : undefined,
     });
 
@@ -663,14 +664,20 @@ export const AnnouncementsDashboard: React.FC<AnnouncementsDashboardProps> = ({
 
     if (res.ok) {
       setWaStatus((prev) => (prev ? { ...prev, isSending: true } : prev));
-      const withImgSuffix = trimmedImage ? ' (صورة + تعليق Media Caption في رسالة واحدة)' : '';
-      const msg =
-        targetAudience === 'specific_person' && selectedTargetMember
-          ? `بدأ إرسال رسالة الواتساب الخاصة${withImgSuffix} إلى ${selectedTargetMember.fullName} بنجاح عبر خادم الواتساب المحلي.`
-          : `بدأ إرسال الرسائل عبر واتساب${withImgSuffix} في الخلفية بأمان إلى ${targetWhatsAppUsers.length} شخص مع الفاصل الزمني.`;
-      setWaSendFeedback({ type: 'success', message: msg });
-      setSuccessBanner(msg);
-      setTimeout(() => setSuccessBanner(null), 8000);
+      if (trimmedImage && res.usedSizeFallback && !res.mediaAcknowledged) {
+        const warnMsg =
+          'استقبل خادم الواتساب المحلي الطلب لكنه ما زال يعمل بالحد القديم (100KB) ولم يؤكد دعم إرسال الصور كـ Media Caption؛ إذا وصل النص بدون الصورة، يرجى تحديث ملف خادم الواتساب المحلي على جهاز اللابتوب بإضافة express.json({ limit: "25mb" }) وقراءة حقل image/media مع caption.';
+        setWaSendFeedback({ type: 'error', message: warnMsg });
+      } else {
+        const withImgSuffix = trimmedImage ? ' (صورة عالية الجودة + Media Caption في رسالة واحدة)' : '';
+        const msg =
+          targetAudience === 'specific_person' && selectedTargetMember
+            ? `بدأ إرسال رسالة الواتساب الخاصة${withImgSuffix} إلى ${selectedTargetMember.fullName} بنجاح عبر خادم الواتساب المحلي.`
+            : `بدأ إرسال الرسائل عبر واتساب${withImgSuffix} في الخلفية بأمان إلى ${targetWhatsAppUsers.length} شخص مع الفاصل الزمني.`;
+        setWaSendFeedback({ type: 'success', message: msg });
+        setSuccessBanner(msg);
+        setTimeout(() => setSuccessBanner(null), 8000);
+      }
     } else {
       if (res.unreachable) {
         setWaStatus(null);
@@ -813,9 +820,16 @@ export const AnnouncementsDashboard: React.FC<AnnouncementsDashboardProps> = ({
         return;
       }
       try {
-        const compressed = await compressImageDataUrl(res, 900, 0.82, 140_000);
-        setImageUrl(compressed);
+        // High-quality crisp copy for WhatsApp Media Caption (up to 1280px / ~380KB)
+        // AND sharp optimized copy for fast in-site announcements (up to 1080px / ~220KB)
+        const [waCrisp, siteCrisp] = await Promise.all([
+          compressImageDataUrl(res, 1280, 0.86, 380_000),
+          compressImageDataUrl(res, 1080, 0.84, 220_000),
+        ]);
+        setWaHdImageUrl(waCrisp);
+        setImageUrl(siteCrisp);
       } catch {
+        setWaHdImageUrl(res);
         setImageUrl(res);
       } finally {
         setIsCompressingImage(false);
@@ -877,6 +891,7 @@ export const AnnouncementsDashboard: React.FC<AnnouncementsDashboardProps> = ({
     oneSignalService.sendAnnouncementPush(created).catch(() => {});
     setAnnouncements(storageService.getAnnouncements());
     setImageUrl('');
+    setWaHdImageUrl('');
     setIsCreateModalOpen(false);
     setSuccessBanner(
       targetAudience === 'specific_person' && selectedTargetMember
@@ -1446,7 +1461,10 @@ export const AnnouncementsDashboard: React.FC<AnnouncementsDashboardProps> = ({
                     />
                     <button
                       type="button"
-                      onClick={() => setImageUrl('')}
+                      onClick={() => {
+                        setImageUrl('');
+                        setWaHdImageUrl('');
+                      }}
                       className="absolute top-2 left-2 px-2.5 py-1 rounded-xl bg-rose-600/90 hover:bg-rose-700 text-white text-[11px] font-bold flex items-center gap-1 shadow-md cursor-pointer"
                     >
                       <X className="w-3.5 h-3.5" />
@@ -2404,6 +2422,8 @@ export const AnnouncementsDashboard: React.FC<AnnouncementsDashboardProps> = ({
                           <img
                             src={ann.imageUrl}
                             alt={ann.title || 'صورة الإعلان'}
+                            loading="lazy"
+                            decoding="async"
                             className="max-h-96 w-full object-contain transition duration-300 group-hover/img:scale-[1.01]"
                           />
                           <div className="absolute bottom-2.5 left-2.5 px-2.5 py-1 rounded-xl bg-slate-900/75 backdrop-blur-xs text-white text-[11px] font-bold flex items-center gap-1.5 shadow-md">

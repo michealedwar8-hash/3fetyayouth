@@ -436,6 +436,8 @@ export const MemberAnnouncements: React.FC<MemberAnnouncementsProps> = ({
                         <img
                           src={announcement.imageUrl}
                           alt={announcement.title || 'صورة الإعلان'}
+                          loading="lazy"
+                          decoding="async"
                           className="max-h-96 w-full object-contain transition duration-300 group-hover/img:scale-[1.01]"
                         />
                         <div className="absolute bottom-2.5 left-2.5 px-2.5 py-1 rounded-xl bg-slate-900/75 backdrop-blur-xs text-white text-[11px] font-bold flex items-center gap-1.5 shadow-md">

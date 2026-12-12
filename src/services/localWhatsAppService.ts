@@ -14,6 +14,7 @@ export interface LocalWhatsAppStatus {
   settings: LocalWhatsAppSettings;
   connectedAccountPhone?: string;
   connectedAccountName?: string;
+  supportsMediaCaption?: boolean;
 }
 
 export interface LocalWhatsAppBulkUser {
@@ -46,6 +47,8 @@ export interface LocalWhatsAppResult<T = unknown> {
   unreachable?: boolean;
   error?: string;
   data?: T;
+  usedSizeFallback?: boolean;
+  mediaAcknowledged?: boolean;
 }
 
 let activeBaseUrl = LOCAL_WHATSAPP_BASE_URL;
@@ -244,6 +247,7 @@ function extractStatusAndSettings(rawPayload: unknown): {
   countryCode: string;
   connectedAccountPhone: string;
   connectedAccountName: string;
+  supportsMediaCaption?: boolean;
 } {
   const outer = asRecord(rawPayload) || {};
   const innerData = asRecord(outer.data);
@@ -378,6 +382,14 @@ function extractStatusAndSettings(rawPayload: unknown): {
     root.isSending ?? root.sending ?? root.busy ?? root.inProgress ?? false
   );
 
+  const supportsMediaRaw =
+    root.supportsMediaCaption ??
+    root.supportsMedia ??
+    root.supportsImages ??
+    root.mediaSupported;
+  const supportsMediaCaption =
+    typeof supportsMediaRaw === 'boolean' ? supportsMediaRaw : undefined;
+
   return {
     connected,
     isSending,
@@ -386,6 +398,7 @@ function extractStatusAndSettings(rawPayload: unknown): {
     countryCode,
     connectedAccountPhone,
     connectedAccountName,
+    supportsMediaCaption,
   };
 }
 
@@ -453,6 +466,7 @@ export const localWhatsAppService = {
         settings: resolvedSettings,
         connectedAccountPhone: parsed.connectedAccountPhone || undefined,
         connectedAccountName: parsed.connectedAccountName || undefined,
+        supportsMediaCaption: parsed.supportsMediaCaption,
       },
     };
   },
@@ -572,9 +586,10 @@ export const localWhatsAppService = {
       );
     }
 
-    // Express default express.json() limit is 100kb (102,400 bytes).
-    // Budget every request strictly below 94,000 UTF-8 bytes so HTTP 413 never happens,
-    // and automatically retry with smaller budgets if a local server uses an even stricter cap.
+    // Attempt 1 sends a CRISP HIGH-QUALITY image (up to ~380KB, 1280px JPEG) for sharp poster text
+    // with ZERO lag (sent ONCE for the entire users list, never repeated per recipient).
+    // If the local WhatsApp server still uses Express's default 100kb JSON limit (HTTP 413),
+    // automatically fall back below 94KB / 46KB / 24KB so the request still succeeds cleanly.
     const isDataUrl = /^data:image\//i.test(rawImage);
     const overheadMetaBytes = utf8ByteLength(
       JSON.stringify({
@@ -598,11 +613,15 @@ export const localWhatsAppService = {
       })
     );
 
-    const attemptSpecs: Array<{ totalLimitBytes: number; preferMediaMirror: boolean }> = [
-      { totalLimitBytes: 94_000, preferMediaMirror: true },
-      { totalLimitBytes: 86_000, preferMediaMirror: false },
-      { totalLimitBytes: 46_000, preferMediaMirror: false },
-      { totalLimitBytes: 24_000, preferMediaMirror: false },
+    const attemptSpecs: Array<{
+      totalLimitBytes: number;
+      preferMediaMirror: boolean;
+      isFallback: boolean;
+    }> = [
+      { totalLimitBytes: 950_000, preferMediaMirror: true, isFallback: false },
+      { totalLimitBytes: 94_000, preferMediaMirror: false, isFallback: true },
+      { totalLimitBytes: 46_000, preferMediaMirror: false, isFallback: true },
+      { totalLimitBytes: 24_000, preferMediaMirror: false, isFallback: true },
     ];
 
     let lastResult: LocalWhatsAppResult<Record<string, unknown>> = {
@@ -612,21 +631,15 @@ export const localWhatsAppService = {
 
     for (let i = 0; i < attemptSpecs.length; i++) {
       const spec = attemptSpecs[i];
-      const remainingBytes = spec.totalLimitBytes - overheadMetaBytes - 400;
+      const remainingBytes = spec.totalLimitBytes - overheadMetaBytes - 500;
       if (remainingBytes < 6_000 && i < attemptSpecs.length - 1) {
         continue;
       }
 
-      let useMirror = spec.preferMediaMirror;
-      let maxCharsPerCopy = useMirror
-        ? Math.floor(remainingBytes / 2)
+      const useMirror = spec.preferMediaMirror && remainingBytes >= 160_000;
+      const maxCharsPerCopy = useMirror
+        ? Math.min(420_000, Math.floor(remainingBytes / 2))
         : Math.max(6_000, remainingBytes);
-
-      // If dual-copy budget would crush readability below 28KB per copy, prefer 1 crisp copy instead
-      if (useMirror && maxCharsPerCopy < 28_000) {
-        useMirror = false;
-        maxCharsPerCopy = Math.max(6_000, remainingBytes);
-      }
 
       let candidateImage = rawImage;
       if (isDataUrl && candidateImage.length > maxCharsPerCopy && payload.compressImageForBudget) {
@@ -637,7 +650,6 @@ export const localWhatsAppService = {
         }
       }
 
-      // Final exact-byte guard: if dual copy still exceeds limit, drop mirror to keep 1 sharp copy under budget
       let bodyObj = buildBodyWithImage(candidateImage, useMirror);
       let bodyStr = JSON.stringify(bodyObj);
       if (useMirror && utf8ByteLength(bodyStr) > spec.totalLimitBytes) {
@@ -649,10 +661,7 @@ export const localWhatsAppService = {
         utf8ByteLength(bodyStr) > spec.totalLimitBytes &&
         payload.compressImageForBudget
       ) {
-        const strictChars = Math.max(
-          5_000,
-          spec.totalLimitBytes - overheadMetaBytes - 600
-        );
+        const strictChars = Math.max(5_000, spec.totalLimitBytes - overheadMetaBytes - 700);
         try {
           candidateImage = await payload.compressImageForBudget(strictChars);
           bodyObj = buildBodyWithImage(candidateImage, false);
@@ -669,7 +678,24 @@ export const localWhatsAppService = {
         30000
       );
 
-      if (res.ok || res.unreachable || res.status !== 413) {
+      if (res.ok) {
+        const d = asRecord(res.data) || {};
+        const mediaAck = Boolean(
+          d.hasImage === true ||
+            d.withImage === true ||
+            d.mediaSent === true ||
+            d.supportsMediaCaption === true ||
+            d.sendMode === 'media_caption' ||
+            d.mode === 'media_caption'
+        );
+        return {
+          ...res,
+          usedSizeFallback: spec.isFallback,
+          mediaAcknowledged: mediaAck,
+        };
+      }
+
+      if (res.unreachable || res.status !== 413) {
         return res;
       }
       lastResult = res;
@@ -678,7 +704,7 @@ export const localWhatsAppService = {
     return {
       ...lastResult,
       error:
-        'رفض خادم الواتساب المحلي حجم الطلب (رمز الخطأ: 413). تأكد من رفع حد express.json({ limit: "25mb" }) في خادم الواتساب المحلي إذا كانت القائمة كبيرة جداً.',
+        'رفض خادم الواتساب المحلي حجم الطلب (رمز الخطأ: 413). يجب إضافة express.json({ limit: "25mb" }) ودعم إرسال الصورة كـ Media Caption في ملف خادم الواتساب المحلي على جهاز اللابتوب.',
     };
   },
 
