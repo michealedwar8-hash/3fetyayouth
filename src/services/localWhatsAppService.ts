@@ -8,6 +8,19 @@ export interface LocalWhatsAppSettings {
   countryCode: string;
 }
 
+export interface LocalWhatsAppProgress {
+  total: number;
+  sent: number;
+  failed: number;
+  skipped: number;
+  remaining: number;
+  inCooldown: boolean;
+  cooldownSecondsLeft: number;
+  currentUserName?: string;
+  canResume: boolean;
+  batchSize?: number;
+}
+
 export interface LocalWhatsAppStatus {
   connected: boolean;
   isSending: boolean;
@@ -15,6 +28,8 @@ export interface LocalWhatsAppStatus {
   connectedAccountPhone?: string;
   connectedAccountName?: string;
   supportsMediaCaption?: boolean;
+  antiBanEnabled?: boolean;
+  progress?: LocalWhatsAppProgress;
 }
 
 export interface LocalWhatsAppBulkUser {
@@ -251,6 +266,8 @@ function extractStatusAndSettings(rawPayload: unknown): {
   connectedAccountPhone: string;
   connectedAccountName: string;
   supportsMediaCaption?: boolean;
+  antiBanEnabled?: boolean;
+  progress?: LocalWhatsAppProgress;
 } {
   const outer = asRecord(rawPayload) || {};
   const innerData = asRecord(outer.data);
@@ -393,6 +410,36 @@ function extractStatusAndSettings(rawPayload: unknown): {
   const supportsMediaCaption =
     typeof supportsMediaRaw === 'boolean' ? supportsMediaRaw : undefined;
 
+  const antiBanEnabled =
+    typeof root.antiBanEnabled === 'boolean' ? root.antiBanEnabled : undefined;
+
+  const rawProgress = asRecord(root.progress);
+  let progress: LocalWhatsAppProgress | undefined;
+  if (rawProgress) {
+    const total = Number(rawProgress.total) || 0;
+    const sent = Number(rawProgress.sent) || 0;
+    const failed = Number(rawProgress.failed) || 0;
+    const skipped = Number(rawProgress.skipped) || 0;
+    const remaining = Math.max(0, Number(rawProgress.remaining) || 0);
+    if (total > 0 || remaining > 0 || isSending) {
+      progress = {
+        total,
+        sent,
+        failed,
+        skipped,
+        remaining,
+        inCooldown: Boolean(rawProgress.inCooldown),
+        cooldownSecondsLeft: Math.max(0, Math.round(Number(rawProgress.cooldownSecondsLeft) || 0)),
+        currentUserName:
+          typeof rawProgress.currentUserName === 'string' && rawProgress.currentUserName.trim()
+            ? rawProgress.currentUserName.trim()
+            : undefined,
+        canResume: Boolean(rawProgress.canResume),
+        batchSize: Number(rawProgress.batchSize) || undefined,
+      };
+    }
+  }
+
   return {
     connected,
     isSending,
@@ -402,6 +449,8 @@ function extractStatusAndSettings(rawPayload: unknown): {
     connectedAccountPhone,
     connectedAccountName,
     supportsMediaCaption,
+    antiBanEnabled,
+    progress,
   };
 }
 
@@ -470,6 +519,8 @@ export const localWhatsAppService = {
         connectedAccountPhone: parsed.connectedAccountPhone || undefined,
         connectedAccountName: parsed.connectedAccountName || undefined,
         supportsMediaCaption: parsed.supportsMediaCaption,
+        antiBanEnabled: parsed.antiBanEnabled,
+        progress: parsed.progress,
       },
     };
   },
@@ -733,6 +784,30 @@ export const localWhatsAppService = {
       error:
         'رفض خادم الواتساب المحلي حجم الطلب (رمز الخطأ: 413). يجب إضافة express.json({ limit: "25mb" }) ودعم إرسال الصورة كـ Media Caption في ملف خادم الواتساب المحلي على جهاز اللابتوب.',
     };
+  },
+
+  async stopBulk(
+    clearPending = false
+  ): Promise<LocalWhatsAppResult<Record<string, unknown>>> {
+    return requestLocalServer<Record<string, unknown>>(
+      '/stop-bulk',
+      {
+        method: 'POST',
+        body: JSON.stringify({ clearPending: Boolean(clearPending) }),
+      },
+      10000
+    );
+  },
+
+  async resumeBulk(): Promise<LocalWhatsAppResult<Record<string, unknown>>> {
+    return requestLocalServer<Record<string, unknown>>(
+      '/resume-bulk',
+      {
+        method: 'POST',
+        body: JSON.stringify({}),
+      },
+      15000
+    );
   },
 
   async updateSettings(

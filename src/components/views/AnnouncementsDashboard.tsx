@@ -23,6 +23,9 @@ import {
   Loader2,
   Search,
   User,
+  Pause,
+  Play,
+  ShieldCheck,
 } from 'lucide-react';
 import {
   Announcement,
@@ -433,6 +436,7 @@ export const AnnouncementsDashboard: React.FC<AnnouncementsDashboardProps> = ({
   const [waStatus, setWaStatus] = useState<LocalWhatsAppStatus | null>(null);
   const [isCheckingWaStatus, setIsCheckingWaStatus] = useState(false);
   const [isSendingWhatsApp, setIsSendingWhatsApp] = useState(false);
+  const [isControllingBulk, setIsControllingBulk] = useState(false);
   const [waNameFormat, setWaNameFormat] = useState<WhatsAppNameFormat>('first');
   const [waSendContactCard, setWaSendContactCard] = useState<boolean>(false);
   const [waSendFeedback, setWaSendFeedback] = useState<{
@@ -505,14 +509,42 @@ export const AnnouncementsDashboard: React.FC<AnnouncementsDashboardProps> = ({
     fetchWhatsAppStatus(true);
   }, [canManage, fetchWhatsAppStatus]);
 
-  // While a background WhatsApp send is running, calmly refresh /status every 4s until finished
+  // While a background WhatsApp send is running, calmly refresh /status every 3s until finished
   useEffect(() => {
     if (!canManage || !waStatus?.isSending) return;
     const timer = setInterval(() => {
       fetchWhatsAppStatus(false);
-    }, 4000);
+    }, 3000);
     return () => clearInterval(timer);
   }, [canManage, waStatus?.isSending, fetchWhatsAppStatus]);
+
+  const handleStopWhatsAppBulk = async (clearPending = false) => {
+    if (isControllingBulk) return;
+    setIsControllingBulk(true);
+    const res = await localWhatsAppService.stopBulk(clearPending);
+    setIsControllingBulk(false);
+    if (res.ok) {
+      await fetchWhatsAppStatus(false);
+      setSuccessBanner(
+        clearPending
+          ? 'تم إلغاء دفعة الإرسال المتبقية بنجاح.'
+          : 'تم إيقاف الإرسال مؤقتاً وحفظ المتبقي — يمكنك الاستكمال لاحقاً من نفس النقطة دون تكرار.'
+      );
+      setTimeout(() => setSuccessBanner(null), 6000);
+    }
+  };
+
+  const handleResumeWhatsAppBulk = async () => {
+    if (isControllingBulk || !waStatus?.connected) return;
+    setIsControllingBulk(true);
+    const res = await localWhatsAppService.resumeBulk();
+    setIsControllingBulk(false);
+    if (res.ok) {
+      await fetchWhatsAppStatus(false);
+      setSuccessBanner('تم استكمال إرسال الدفعة المتبقية بأمان مع حماية ضد الحظر.');
+      setTimeout(() => setSuccessBanner(null), 6000);
+    }
+  };
 
   const handleOpenWaSettingsModal = async () => {
     setWaSettingsFeedback(null);
@@ -1289,6 +1321,101 @@ export const AnnouncementsDashboard: React.FC<AnnouncementsDashboardProps> = ({
               </button>
             </div>
           </div>
+
+          {/* Live Anti-Ban Bulk Progress / Cooldown / Resume Strip */}
+          {waStatus?.isSending && waStatus.progress && waStatus.progress.total > 0 && (
+            <div className="p-3.5 rounded-2xl bg-blue-50/80 border border-blue-200/90 space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                <div className="flex items-center gap-2 font-black text-blue-950 flex-wrap">
+                  <ShieldCheck className="w-4 h-4 text-emerald-600 shrink-0" />
+                  <span>
+                    تقدم الإرسال الآمن:{' '}
+                    <span className="font-mono tabular-nums text-blue-800">
+                      {waStatus.progress.sent + waStatus.progress.skipped + waStatus.progress.failed} / {waStatus.progress.total}
+                    </span>
+                  </span>
+                  <span className="text-[11px] font-bold text-emerald-700">
+                    (تم: {waStatus.progress.sent}
+                    {waStatus.progress.skipped > 0 ? ` • متخطى: ${waStatus.progress.skipped}` : ''}
+                    {waStatus.progress.failed > 0 ? ` • فشل: ${waStatus.progress.failed}` : ''})
+                  </span>
+                  {waStatus.progress.inCooldown ? (
+                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-amber-100 text-amber-900 border border-amber-300 text-[11px] font-bold">
+                      <span>استراحة حماية ضد الحظر • يُستأنف خلال {waStatus.progress.cooldownSecondsLeft} ث</span>
+                    </span>
+                  ) : waStatus.progress.currentUserName ? (
+                    <span className="text-[11px] font-bold text-slate-600">
+                      • جاري الإرسال إلى: {waStatus.progress.currentUserName}
+                    </span>
+                  ) : null}
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => handleStopWhatsAppBulk(false)}
+                  disabled={isControllingBulk}
+                  className="px-3 py-1.5 rounded-xl bg-amber-100 hover:bg-amber-200 text-amber-950 border border-amber-300 font-bold text-[11px] inline-flex items-center gap-1.5 transition cursor-pointer disabled:opacity-60"
+                >
+                  <Pause className="w-3.5 h-3.5" />
+                  <span>إيقاف مؤقت وحفظ المتبقي</span>
+                </button>
+              </div>
+
+              <div className="w-full h-2 rounded-full bg-blue-100 overflow-hidden">
+                <div
+                  className="h-full bg-emerald-600 rounded-full transition-all duration-500"
+                  style={{
+                    width: `${Math.min(
+                      100,
+                      Math.round(
+                        ((waStatus.progress.sent +
+                          waStatus.progress.skipped +
+                          waStatus.progress.failed) /
+                          Math.max(1, waStatus.progress.total)) *
+                          100
+                      )
+                    )}%`,
+                  }}
+                />
+              </div>
+            </div>
+          )}
+
+          {!waStatus?.isSending &&
+            waStatus?.progress?.canResume &&
+            waStatus.progress.remaining > 0 && (
+              <div className="p-3.5 rounded-2xl bg-amber-50/90 border border-amber-200 flex flex-wrap items-center justify-between gap-3">
+                <div className="flex items-center gap-2 text-xs font-bold text-amber-950">
+                  <ShieldCheck className="w-4 h-4 text-amber-700 shrink-0" />
+                  <span>
+                    توجد دفعة إرسال محفوظة — تم إرسال{' '}
+                    <strong className="font-mono">{waStatus.progress.sent}</strong> ومتبقي{' '}
+                    <strong className="font-mono">{waStatus.progress.remaining}</strong> من{' '}
+                    <strong className="font-mono">{waStatus.progress.total}</strong> شخص (دون تكرار).
+                  </span>
+                </div>
+                <div className="flex items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    onClick={handleResumeWhatsAppBulk}
+                    disabled={isControllingBulk || !waStatus.connected}
+                    className="px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-[11px] inline-flex items-center gap-1.5 transition cursor-pointer disabled:opacity-50"
+                  >
+                    <Play className="w-3.5 h-3.5" />
+                    <span>استكمال الإرسال المتبقي</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleStopWhatsAppBulk(true)}
+                    disabled={isControllingBulk}
+                    className="px-3 py-1.5 rounded-xl bg-white hover:bg-rose-50 text-rose-700 border border-rose-200 font-bold text-[11px] inline-flex items-center gap-1.5 transition cursor-pointer disabled:opacity-50"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                    <span>إلغاء الدفعة</span>
+                  </button>
+                </div>
+              </div>
+            )}
         </div>
       )}
 
