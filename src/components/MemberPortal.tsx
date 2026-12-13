@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef, useMemo, Suspense, lazy } from 'react';
+import React, { useState, useEffect, useRef, useMemo, Suspense } from 'react';
 import QRCode from 'qrcode';
 import { Registrant, AttendanceRecord, Announcement } from '../types';
 import { 
@@ -26,11 +26,12 @@ import { MemberAnnouncements } from './MemberAnnouncements';
 import { NotificationShade } from './NotificationShade';
 import { AnnouncementModal } from './AnnouncementModal';
 import { formatRecipientNameWithTitle } from '../utils/recipientNameFormatter';
+import { lazyWithRetry } from '../utils/lazyWithRetry';
 
-const EditMemberModal = lazy(() =>
+const EditMemberModal = lazyWithRetry(() =>
   import('./EditMemberModal').then(m => ({ default: m.EditMemberModal }))
 );
-const KahootDashboard = lazy(() =>
+const KahootDashboard = lazyWithRetry(() =>
   import('./views/KahootDashboard').then(m => ({ default: m.KahootDashboard }))
 );
 import {

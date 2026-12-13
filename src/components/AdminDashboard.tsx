@@ -1,24 +1,26 @@
-import React, { useState, useEffect, useMemo, useRef, useCallback, Suspense, lazy } from 'react';
+import React, { useState, useEffect, useMemo, useRef, useCallback, Suspense } from 'react';
 import { AdminSession, Registrant, AttendanceRecord, UserRole, getMemberGender, Announcement } from '../types';
 import { storageService, ROLE_PERMISSIONS, hasAccess, normalizeArabicNameForComparison, isThreePartNameMatch, isPermanentCommunityOwner, normalizeMember } from '../services/storageService';
 import { applySmartNeverShrinkState, filterOutDeletedAndGhosts, isPollingFrozen, deduplicateAndMergeMembers, ensureUniqueSingleCardPerMember, getFastStateSignature, mergeNewMembersAdditive, forceFetchAndSyncAllMembers, getPermanentDeletedIdsSet, getPermanentDeletedNamesSet, getBaseMemberId } from '../cloudflareDb';
 import { oneSignalService } from '../services/oneSignalService';
 import { formatRecipientNameWithTitle } from '../utils/recipientNameFormatter';
+import { lazyWithRetry } from '../utils/lazyWithRetry';
+import { AppErrorBoundary } from './AppErrorBoundary';
 
-const MakhdomeenView = lazy(() => import('./views/MakhdomeenView').then(m => ({ default: m.MakhdomeenView })));
-const NotificationShade = lazy(() => import('./NotificationShade').then(m => ({ default: m.NotificationShade })));
-const AnnouncementModal = lazy(() => import('./AnnouncementModal').then(m => ({ default: m.AnnouncementModal })));
-const VisitationView = lazy(() => import('./views/VisitationView').then(m => ({ default: m.VisitationView })));
-const BirthdaysView = lazy(() => import('./views/BirthdaysView').then(m => ({ default: m.BirthdaysView })));
-const IdCardsGallery = lazy(() => import('./views/IdCardsGallery').then(m => ({ default: m.IdCardsGallery })));
-const SystemDataView = lazy(() => import('./views/SystemDataView').then(m => ({ default: m.SystemDataView })));
-const ScannerView = lazy(() => import('./views/ScannerView').then(m => ({ default: m.ScannerView })));
-const AttendanceLogView = lazy(() => import('./views/AttendanceLogView').then(m => ({ default: m.AttendanceLogView })));
-const AttendanceGiftsView = lazy(() => import('./views/AttendanceGiftsView').then(m => ({ default: m.AttendanceGiftsView })));
-const AnnouncementsDashboard = lazy(() => import('./views/AnnouncementsDashboard').then(m => ({ default: m.AnnouncementsDashboard })));
-const FirebaseSetupView = lazy(() => import('./views/FirebaseSetupView').then(m => ({ default: m.FirebaseSetupView })));
-const KahootDashboard = lazy(() => import('./views/KahootDashboard').then(m => ({ default: m.KahootDashboard })));
-const EventsDashboard = lazy(() => import('./views/EventsDashboard').then(m => ({ default: m.EventsDashboard })));
+const MakhdomeenView = lazyWithRetry(() => import('./views/MakhdomeenView').then(m => ({ default: m.MakhdomeenView })));
+const NotificationShade = lazyWithRetry(() => import('./NotificationShade').then(m => ({ default: m.NotificationShade })));
+const AnnouncementModal = lazyWithRetry(() => import('./AnnouncementModal').then(m => ({ default: m.AnnouncementModal })));
+const VisitationView = lazyWithRetry(() => import('./views/VisitationView').then(m => ({ default: m.VisitationView })));
+const BirthdaysView = lazyWithRetry(() => import('./views/BirthdaysView').then(m => ({ default: m.BirthdaysView })));
+const IdCardsGallery = lazyWithRetry(() => import('./views/IdCardsGallery').then(m => ({ default: m.IdCardsGallery })));
+const SystemDataView = lazyWithRetry(() => import('./views/SystemDataView').then(m => ({ default: m.SystemDataView })));
+const ScannerView = lazyWithRetry(() => import('./views/ScannerView').then(m => ({ default: m.ScannerView })));
+const AttendanceLogView = lazyWithRetry(() => import('./views/AttendanceLogView').then(m => ({ default: m.AttendanceLogView })));
+const AttendanceGiftsView = lazyWithRetry(() => import('./views/AttendanceGiftsView').then(m => ({ default: m.AttendanceGiftsView })));
+const AnnouncementsDashboard = lazyWithRetry(() => import('./views/AnnouncementsDashboard').then(m => ({ default: m.AnnouncementsDashboard })));
+const FirebaseSetupView = lazyWithRetry(() => import('./views/FirebaseSetupView').then(m => ({ default: m.FirebaseSetupView })));
+const KahootDashboard = lazyWithRetry(() => import('./views/KahootDashboard').then(m => ({ default: m.KahootDashboard })));
+const EventsDashboard = lazyWithRetry(() => import('./views/EventsDashboard').then(m => ({ default: m.EventsDashboard })));
 
 const DashboardViewFallback = (
   <div className="py-16 flex flex-col items-center justify-center gap-3 text-slate-500">
@@ -1415,6 +1417,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             </div>
           )}
 
+          <AppErrorBoundary resetKey={activeView} compact>
           <Suspense fallback={DashboardViewFallback}>
             {activeView === 'makhdomeen' && canViewMakhdomeen && (
               <MakhdomeenView 
@@ -1547,6 +1550,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               <FirebaseSetupView />
             )}
           </Suspense>
+          </AppErrorBoundary>
 
           {/* Direct Support / دعم فني WhatsApp Footer */}
           <div className="pt-4 border-t border-slate-200/70 flex justify-center no-print">

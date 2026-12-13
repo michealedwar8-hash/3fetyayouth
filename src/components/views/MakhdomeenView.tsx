@@ -1,4 +1,4 @@
-import React, { useState, useMemo, useEffect, useRef, useCallback, Suspense, lazy } from 'react';
+import React, { useState, useMemo, useEffect, useRef, useCallback, Suspense } from 'react';
 import { Registrant, UserRole, AdminPermissions, getMemberGender } from '../../types';
 import {
   storageService,
@@ -16,9 +16,10 @@ import {
   mergeNewMembersAdditive
 } from '../../services/storageService';
 import { getPermanentDeletedIdsSet, getPermanentDeletedNamesSet, getFastStateSignature } from '../../cloudflareDb';
+import { lazyWithRetry } from '../../utils/lazyWithRetry';
 
-const EditMemberModal = lazy(() => import('../EditMemberModal').then(m => ({ default: m.EditMemberModal })));
-const IdCardItem = lazy(() => import('../IdCardItem').then(m => ({ default: m.IdCardItem })));
+const EditMemberModal = lazyWithRetry(() => import('../EditMemberModal').then(m => ({ default: m.EditMemberModal })));
+const IdCardItem = lazyWithRetry(() => import('../IdCardItem').then(m => ({ default: m.IdCardItem })));
 import { PhotoLightboxModal } from '../PhotoLightboxModal';
 import { 
   Users, 

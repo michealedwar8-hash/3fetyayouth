@@ -3,12 +3,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useState, useEffect, useMemo, useCallback, Suspense, lazy } from 'react';
+import React, { useState, useEffect, useMemo, useCallback, Suspense } from 'react';
 import { MemberLogin } from './components/MemberLogin';
 import { Registrant, AdminSession, Announcement, UserRole, getMemberGender } from './types';
 import { ROLE_PERMISSIONS, storageService, notificationService, isPermanentCommunityOwner } from './services/storageService';
 import { oneSignalService } from './services/oneSignalService';
 import { formatRecipientNameWithTitle } from './utils/recipientNameFormatter';
+import { lazyWithRetry } from './utils/lazyWithRetry';
 import {
   clientToMasterPhotoAndDataShield,
   enforceNuclearStaleCacheReset,
@@ -33,34 +34,34 @@ const IMPERSONATION_ROLE_LABELS: Record<UserRole, string> = {
   member: 'مخدوم'
 };
 
-const WhatsAppPushToast = lazy(() =>
+const WhatsAppPushToast = lazyWithRetry(() =>
   import('./components/WhatsAppPushToast').then(m => ({ default: m.WhatsAppPushToast }))
 );
-const AnnouncementModal = lazy(() =>
+const AnnouncementModal = lazyWithRetry(() =>
   import('./components/AnnouncementModal').then(m => ({ default: m.AnnouncementModal }))
 );
-const RegistrationPortal = lazy(() =>
+const RegistrationPortal = lazyWithRetry(() =>
   import('./components/RegistrationPortal').then(m => ({ default: m.RegistrationPortal }))
 );
-const MemberPortal = lazy(() =>
+const MemberPortal = lazyWithRetry(() =>
   import('./components/MemberPortal').then(m => ({ default: m.MemberPortal }))
 );
-const AdminLogin = lazy(() =>
+const AdminLogin = lazyWithRetry(() =>
   import('./components/AdminLogin').then(m => ({ default: m.AdminLogin }))
 );
-const AdminDashboard = lazy(() =>
+const AdminDashboard = lazyWithRetry(() =>
   import('./components/AdminDashboard').then(m => ({ default: m.AdminDashboard }))
 );
-const PublicEventRegistration = lazy(() =>
+const PublicEventRegistration = lazyWithRetry(() =>
   import('./components/PublicEventRegistration').then(m => ({ default: m.PublicEventRegistration }))
 );
-const OwnerTextEditor = lazy(() =>
+const OwnerTextEditor = lazyWithRetry(() =>
   import('./components/OwnerTextEditor').then(m => ({ default: m.OwnerTextEditor }))
 );
-const EditMemberModal = lazy(() =>
+const EditMemberModal = lazyWithRetry(() =>
   import('./components/EditMemberModal').then(m => ({ default: m.EditMemberModal }))
 );
-const SpecialLinkVisitationPortal = lazy(() =>
+const SpecialLinkVisitationPortal = lazyWithRetry(() =>
   import('./components/SpecialLinkVisitationPortal').then(m => ({ default: m.SpecialLinkVisitationPortal }))
 );
 

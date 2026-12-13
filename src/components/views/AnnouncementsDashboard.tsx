@@ -26,6 +26,8 @@ import {
   Pause,
   Play,
   ShieldCheck,
+  Pencil,
+  RotateCcw,
 } from 'lucide-react';
 import {
   Announcement,
@@ -178,6 +180,26 @@ const ANNOUNCEMENT_TEMPLATES: {
     description: 'صياغة رسالة حرة مخصصة لجميع الشباب أو لمجموعة محددة.',
   },
 ];
+
+const CUSTOM_TEMPLATES_STORAGE_KEY = 'three_youths_custom_announcement_templates_v1';
+
+interface SavedTemplateOverride {
+  title: string;
+  content: string;
+}
+
+function loadSavedCustomTemplates(): Partial<Record<AnnouncementTemplateType, SavedTemplateOverride>> {
+  try {
+    if (typeof localStorage === 'undefined') return {};
+    const raw = localStorage.getItem(CUSTOM_TEMPLATES_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object') return {};
+    return parsed as Partial<Record<AnnouncementTemplateType, SavedTemplateOverride>>;
+  } catch {
+    return {};
+  }
+}
 
 const REACTION_EMOJIS = ['❤️', '🙏', '🕊️', '👍', '🎉', '🔥'];
 
@@ -408,10 +430,48 @@ export const AnnouncementsDashboard: React.FC<AnnouncementsDashboardProps> = ({
     };
   }, []);
 
+  const [customTemplates, setCustomTemplates] = useState<
+    Partial<Record<AnnouncementTemplateType, SavedTemplateOverride>>
+  >(() => loadSavedCustomTemplates());
+  const [templateSaveFeedback, setTemplateSaveFeedback] = useState<string | null>(null);
+
+  const resolvedTemplates = useMemo(
+    () =>
+      ANNOUNCEMENT_TEMPLATES.map((tpl) => {
+        const override = customTemplates[tpl.id];
+        const effectiveTitle =
+          override && typeof override.title === 'string' && override.title.trim()
+            ? override.title
+            : tpl.title;
+        const effectiveContent =
+          override && typeof override.content === 'string' && override.content.trim()
+            ? override.content
+            : tpl.content;
+        const isCustomized =
+          Boolean(override) &&
+          (effectiveTitle !== tpl.title || effectiveContent !== tpl.content);
+        return {
+          ...tpl,
+          title: effectiveTitle,
+          content: effectiveContent,
+          defaultTitle: tpl.title,
+          defaultContent: tpl.content,
+          isCustomized,
+        };
+      }),
+    [customTemplates]
+  );
+
   const [templateType, setTemplateType] =
     useState<AnnouncementTemplateType>('meeting_reminder_7pm');
-  const [title, setTitle] = useState(ANNOUNCEMENT_TEMPLATES[0].title);
-  const [content, setContent] = useState(ANNOUNCEMENT_TEMPLATES[0].content);
+  const [title, setTitle] = useState(() => {
+    const saved = loadSavedCustomTemplates()['meeting_reminder_7pm'];
+    return saved?.title?.trim() || ANNOUNCEMENT_TEMPLATES[0].title;
+  });
+  const [content, setContent] = useState(() => {
+    const saved = loadSavedCustomTemplates()['meeting_reminder_7pm'];
+    return saved?.content?.trim() || ANNOUNCEMENT_TEMPLATES[0].content;
+  });
   const [imageUrl, setImageUrl] = useState('');
   const [waHdImageUrl, setWaHdImageUrl] = useState('');
   const [waImageMeta, setWaImageMeta] = useState<{
@@ -742,19 +802,91 @@ export const AnnouncementsDashboard: React.FC<AnnouncementsDashboardProps> = ({
     return normalizedWhatsAppTemplate.replace(/\{name\}/gi, previewWhatsAppName);
   }, [normalizedWhatsAppTemplate, previewWhatsAppName]);
 
-  const handleSelectTemplate = (tplId: AnnouncementTemplateType) => {
+  const activeTemplateObj = useMemo(
+    () => resolvedTemplates.find((t) => t.id === templateType) || resolvedTemplates[0],
+    [resolvedTemplates, templateType]
+  );
+
+  const isCurrentTemplateDirty = useMemo(() => {
+    if (!activeTemplateObj) return false;
+    return (
+      title.trim() !== activeTemplateObj.title.trim() ||
+      content.trim() !== activeTemplateObj.content.trim()
+    );
+  }, [activeTemplateObj, title, content]);
+
+  const isCurrentTemplateDifferentFromDefault = useMemo(() => {
+    if (!activeTemplateObj) return false;
+    return (
+      activeTemplateObj.isCustomized ||
+      title.trim() !== activeTemplateObj.defaultTitle.trim() ||
+      content.trim() !== activeTemplateObj.defaultContent.trim()
+    );
+  }, [activeTemplateObj, title, content]);
+
+  const handleSelectTemplate = (tplId: AnnouncementTemplateType, focusEditor = false) => {
     setTemplateType(tplId);
-    const tpl = ANNOUNCEMENT_TEMPLATES.find((t) => t.id === tplId);
+    setTemplateSaveFeedback(null);
+    const tpl = resolvedTemplates.find((t) => t.id === tplId);
     if (tpl) {
       setTitle(tpl.title);
       setContent(tpl.content);
       setTargetAudience(tpl.target);
     }
+    if (focusEditor) {
+      requestAnimationFrame(() => {
+        const textarea = contentTextareaRef.current;
+        if (textarea) {
+          textarea.scrollIntoView({ behavior: 'smooth', block: 'center' });
+          textarea.focus();
+          const len = textarea.value.length;
+          textarea.setSelectionRange(len, len);
+        }
+      });
+    }
   };
 
-  // Inserts `{name}` at the exact cursor position in the message editor if not already present
+  const handleSaveCurrentTemplate = () => {
+    const cleanTitle = title.trim();
+    const cleanContent = content.trim();
+    if (!cleanTitle || !cleanContent) return;
+    setCustomTemplates((prev) => {
+      const next = {
+        ...prev,
+        [templateType]: {
+          title: cleanTitle,
+          content: cleanContent,
+        },
+      };
+      try {
+        localStorage.setItem(CUSTOM_TEMPLATES_STORAGE_KEY, JSON.stringify(next));
+      } catch {}
+      return next;
+    });
+    setTemplateSaveFeedback('تم حفظ تعديل نص القالب بنجاح ✓');
+    setTimeout(() => setTemplateSaveFeedback(null), 3500);
+  };
+
+  const handleResetCurrentTemplate = () => {
+    const defaultTpl = ANNOUNCEMENT_TEMPLATES.find((t) => t.id === templateType);
+    if (!defaultTpl) return;
+    setTitle(defaultTpl.title);
+    setContent(defaultTpl.content);
+    setCustomTemplates((prev) => {
+      if (!prev[templateType]) return prev;
+      const next = { ...prev };
+      delete next[templateType];
+      try {
+        localStorage.setItem(CUSTOM_TEMPLATES_STORAGE_KEY, JSON.stringify(next));
+      } catch {}
+      return next;
+    });
+    setTemplateSaveFeedback('تمت استعادة النص الأصلي للقالب ✓');
+    setTimeout(() => setTemplateSaveFeedback(null), 3500);
+  };
+
+  // Inserts `{name}` at the exact cursor position in the message editor
   const handleInsertNameAtCursor = () => {
-    if (content.includes('{name}')) return;
     const token = '{name}';
     const textarea = contentTextareaRef.current;
     if (textarea) {
@@ -1578,46 +1710,82 @@ export const AnnouncementsDashboard: React.FC<AnnouncementsDashboardProps> = ({
                 </div>
               </div>
               <div>
-                <label className="text-xs font-bold text-slate-700 block mb-2">
-                  اختر من القوالب الجاهزة أو اكتب رسالة حرة:
-                </label>
+                <div className="flex items-center justify-between gap-2 mb-2 flex-wrap">
+                  <label className="text-xs font-bold text-slate-700">
+                    اختر من القوالب الجاهزة (كلها قابلة للتعديل والحفظ قبل الإرسال):
+                  </label>
+                  <span className="text-[11px] font-bold text-blue-700 bg-blue-50 border border-blue-200 px-2 py-0.5 rounded-lg">
+                    يمكنك تعديل نص أي قالب بحرية قبل الإرسال
+                  </span>
+                </div>
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                  {ANNOUNCEMENT_TEMPLATES.map((tpl) => (
-                    <button
-                      key={tpl.id}
-                      type="button"
-                      onClick={() => handleSelectTemplate(tpl.id)}
-                      className={`p-3 rounded-2xl border text-right transition flex flex-col justify-between ${
-                        templateType === tpl.id
-                          ? 'border-blue-600 bg-blue-50/50 ring-2 ring-blue-500/30'
-                          : 'border-slate-200 hover:border-slate-300 hover:bg-slate-50'
-                      }`}
-                    >
-                      <div className="flex items-center justify-between mb-1">
-                        <span className="text-xs font-black text-slate-900">
-                          {tpl.name}
-                        </span>
-                        {templateType === tpl.id && (
-                          <span className="w-2 h-2 rounded-full bg-blue-600" />
-                        )}
+                  {resolvedTemplates.map((tpl) => {
+                    const isSelected = templateType === tpl.id;
+                    return (
+                      <div
+                        key={tpl.id}
+                        role="button"
+                        tabIndex={0}
+                        onClick={() => handleSelectTemplate(tpl.id, false)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter' || e.key === ' ') {
+                            e.preventDefault();
+                            handleSelectTemplate(tpl.id, false);
+                          }
+                        }}
+                        className={`p-3 rounded-2xl border text-right transition flex flex-col justify-between gap-2 cursor-pointer ${
+                          isSelected
+                            ? 'border-blue-600 bg-blue-50/50 ring-2 ring-blue-500/30'
+                            : 'border-slate-200 hover:border-slate-300 hover:bg-slate-50'
+                        }`}
+                      >
+                        <div>
+                          <div className="flex items-center justify-between gap-2 mb-1">
+                            <div className="flex items-center gap-1.5 min-w-0">
+                              <span className="text-xs font-black text-slate-900 truncate">
+                                {tpl.name}
+                              </span>
+                              {tpl.isCustomized && (
+                                <span className="px-1.5 py-0.5 rounded-md bg-emerald-100 text-emerald-800 text-[10px] font-bold shrink-0">
+                                  مُعدَّل
+                                </span>
+                              )}
+                            </div>
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                handleSelectTemplate(tpl.id, true);
+                              }}
+                              className="px-2 py-0.5 rounded-lg bg-white hover:bg-blue-100 text-blue-700 border border-blue-200 text-[10px] font-bold inline-flex items-center gap-1 shrink-0 transition cursor-pointer"
+                              title="اختيار هذا القالب وتعديل نصه مباشرة"
+                            >
+                              <Pencil className="w-3 h-3" />
+                              <span>تعديل النص</span>
+                            </button>
+                          </div>
+                          <p className="text-[11px] text-slate-600 leading-relaxed line-clamp-2">
+                            {tpl.content}
+                          </p>
+                        </div>
                       </div>
-                      <p className="text-[11px] text-slate-500 leading-relaxed">
-                        {tpl.description}
-                      </p>
-                    </button>
-                  ))}
+                    );
+                  })}
                 </div>
               </div>
 
               <div>
                 <label className="text-xs font-bold text-slate-700 block mb-1">
-                  عنوان الإعلان:
+                  عنوان الإعلان (قابل للتعديل):
                 </label>
                 <input
                   type="text"
                   required
                   value={title}
-                  onChange={(e) => setTitle(e.target.value)}
+                  onChange={(e) => {
+                    setTitle(e.target.value);
+                    setTemplateSaveFeedback(null);
+                  }}
                   placeholder="مثال: تذكير بموعد الاجتماع الليلة 🕊️"
                   className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm font-bold focus:outline-hidden focus:border-blue-500 focus:ring-1 focus:ring-blue-500"
                 />
@@ -1626,37 +1794,66 @@ export const AnnouncementsDashboard: React.FC<AnnouncementsDashboardProps> = ({
               <div>
                 <div className="flex items-center justify-between gap-2 mb-1.5 flex-wrap">
                   <label className="text-xs font-bold text-slate-700">
-                    نص الإعلان أو رسالة الواتساب:
+                    نص الإعلان أو رسالة الواتساب (عدّل النص بحرية قبل الإرسال):
                   </label>
-                  <button
-                    type="button"
-                    onClick={handleInsertNameAtCursor}
-                    disabled={content.includes('{name}')}
-                    className={`inline-flex items-center gap-1.5 text-[11px] font-bold px-2.5 py-1 rounded-lg border transition cursor-pointer disabled:cursor-default ${
-                      content.includes('{name}')
-                        ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
-                        : 'bg-blue-50 hover:bg-blue-100 text-blue-700 border-blue-200'
-                    }`}
-                    title="إدراج رمز اسم الشخص {name} في موضع المؤشر داخل الرسالة"
-                  >
-                    <UserPlus className="w-3.5 h-3.5 shrink-0" />
-                    <span>
-                      {content.includes('{name}')
-                        ? 'تم إدراج {name}'
-                        : 'إدراج اسم الشخص'}
-                    </span>
-                    <span className="font-mono text-[10px] opacity-80">{'{name}'}</span>
-                  </button>
+                  <div className="flex items-center gap-1.5 flex-wrap">
+                    <button
+                      type="button"
+                      onClick={handleInsertNameAtCursor}
+                      className="inline-flex items-center gap-1.5 text-[11px] font-bold px-2.5 py-1 rounded-lg border bg-blue-50 hover:bg-blue-100 text-blue-700 border-blue-200 transition cursor-pointer"
+                      title="إدراج رمز اسم الشخص {name} في موضع المؤشر داخل الرسالة"
+                    >
+                      <UserPlus className="w-3.5 h-3.5 shrink-0" />
+                      <span>إدراج اسم الشخص</span>
+                      <span className="font-mono text-[10px] opacity-80">{'{name}'}</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={handleSaveCurrentTemplate}
+                      disabled={!isCurrentTemplateDirty || !title.trim() || !content.trim()}
+                      className={`inline-flex items-center gap-1 text-[11px] font-bold px-2.5 py-1 rounded-lg border transition cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed ${
+                        isCurrentTemplateDirty
+                          ? 'bg-emerald-600 hover:bg-emerald-700 text-white border-emerald-600 shadow-2xs'
+                          : 'bg-slate-50 text-slate-500 border-slate-200'
+                      }`}
+                      title="حفظ النص المعدّل ليبقى هو النص الافتراضي لهذا القالب في المرات القادمة"
+                    >
+                      <Save className="w-3.5 h-3.5 shrink-0" />
+                      <span>حفظ التعديل في القالب</span>
+                    </button>
+
+                    {isCurrentTemplateDifferentFromDefault && (
+                      <button
+                        type="button"
+                        onClick={handleResetCurrentTemplate}
+                        className="inline-flex items-center gap-1 text-[11px] font-bold px-2.5 py-1 rounded-lg border bg-amber-50 hover:bg-amber-100 text-amber-800 border-amber-200 transition cursor-pointer"
+                        title="استعادة العنوان والنص الافتراضي الأصلي لهذا القالب"
+                      >
+                        <RotateCcw className="w-3.5 h-3.5 shrink-0" />
+                        <span>استعادة الأصلي</span>
+                      </button>
+                    )}
+                  </div>
                 </div>
                 <textarea
                   ref={contentTextareaRef}
-                  rows={3}
+                  rows={4}
                   required
                   value={content}
-                  onChange={(e) => setContent(e.target.value)}
-                  placeholder="اكتب نص الإعلان أو الرسالة هنا..."
-                  className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm leading-relaxed focus:outline-hidden focus:border-blue-500 focus:ring-1 focus:ring-blue-500"
+                  onChange={(e) => {
+                    setContent(e.target.value);
+                    setTemplateSaveFeedback(null);
+                  }}
+                  placeholder="اكتب أو عدّل نص الإعلان أو الرسالة هنا..."
+                  className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 bg-white text-sm leading-relaxed focus:outline-hidden focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20"
                 />
+                {templateSaveFeedback && (
+                  <p className="text-[11px] font-bold text-emerald-700 mt-1 flex items-center gap-1">
+                    <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                    <span>{templateSaveFeedback}</span>
+                  </p>
+                )}
                 <p className="text-[11px] text-slate-500 mt-1">
                   يتم استبدال <strong className="font-mono text-slate-700">{'{name}'}</strong> أو{' '}
                   <strong>[الاسم الأول]</strong> تلقائياً باسم كل شخص في الموقع وعند الإرسال إلى خادم الواتساب المحلي.
