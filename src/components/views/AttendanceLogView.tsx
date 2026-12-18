@@ -1,4 +1,4 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useRef, useCallback } from 'react';
 import { AttendanceRecord, MeetingHolidayEntry, Registrant, UserRole, VisitationNote } from '../../types';
 import { exportToCSV, storageService, playAttendanceBeep, deduplicateAndMergeMembers, calculateAbsenceWithHolidays } from '../../services/storageService';
 import { 
@@ -442,6 +442,7 @@ export const AttendanceLogView: React.FC<AttendanceLogViewProps> = ({
   // Subscribe to real-time storage updates (Cloudflare D1 & SSE) and pull authoritative attendance on mount
   React.useEffect(() => {
     const unsub = storageService.subscribe(() => {
+      setVisitationNotes(storageService.getVisitationNotes());
       setLiveSyncVersion(v => v + 1);
       onRefresh?.();
     });
@@ -460,16 +461,22 @@ export const AttendanceLogView: React.FC<AttendanceLogViewProps> = ({
       const nextUtc = new Date().toISOString().split('T')[0];
       setTodayStr(prev => (prev !== nextUtc ? nextUtc : prev));
     };
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'visible') {
+        syncUtcDate();
+      }
+    };
     const timer = setInterval(syncUtcDate, 15000);
     window.addEventListener('focus', syncUtcDate);
+    document.addEventListener('visibilitychange', handleVisibilityChange);
     return () => {
       clearInterval(timer);
       window.removeEventListener('focus', syncUtcDate);
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
     };
   }, []);
 
-  const utcNow = new Date(`${todayStr}T12:00:00.000Z`);
-  const localTodayStr = todayStr;
+  const utcNow = useMemo(() => new Date(`${todayStr}T12:00:00.000Z`), [todayStr]);
 
   // Active section tab:
   // 1 = سجل حضور اليوم الحالي بالتوقيت العالمي
@@ -489,11 +496,24 @@ export const AttendanceLogView: React.FC<AttendanceLogViewProps> = ({
   const [quickPasteText, setQuickPasteText] = useState<string>('');
   const [importFeedback, setImportFeedback] = useState<string | null>(null);
 
-  // Multi-Year Calendar State
-  const [calendarYear, setCalendarYear] = useState<number>(utcNow.getUTCFullYear());
+  // Multi-Year Calendar State (initialized strictly to current UTC year, month & day)
+  const [calendarYear, setCalendarYear] = useState<number>(() => new Date().getUTCFullYear());
   const [customYearInput, setCustomYearInput] = useState<string>('');
-  const [calendarMonth, setCalendarMonth] = useState<number>(utcNow.getUTCMonth()); // 0-indexed
-  const [selectedCalendarDate, setSelectedCalendarDate] = useState<string>(todayStr);
+  const [calendarMonth, setCalendarMonth] = useState<number>(() => new Date().getUTCMonth()); // 0-indexed
+  const [selectedCalendarDate, setSelectedCalendarDate] = useState<string>(() => new Date().toISOString().split('T')[0]);
+  const prevTodayStrRef = useRef<string>(todayStr);
+
+  // Jump immediately to the live current UTC year, month & day
+  const handleJumpToUtcToday = useCallback(() => {
+    const now = new Date();
+    const freshToday = now.toISOString().split('T')[0];
+    setTodayStr(prev => (prev !== freshToday ? freshToday : prev));
+    setCalendarYear(now.getUTCFullYear());
+    setCalendarMonth(now.getUTCMonth());
+    setSelectedCalendarDate(freshToday);
+    setCustomYearInput('');
+    setSelectedDateSearchQuery('');
+  }, []);
 
   // ==========================================
   // MEETING HOLIDAYS ("إجازة الاجتماع") STATE & HANDLERS
@@ -592,14 +612,22 @@ export const AttendanceLogView: React.FC<AttendanceLogViewProps> = ({
   const [newNoteContent, setNewNoteContent] = useState<string>('');
   const [noteSaveSuccess, setNoteSaveSuccess] = useState<boolean>(false);
 
+  // Auto-advance calendar selection across UTC midnight if user was viewing the previous UTC day/month
   React.useEffect(() => {
-    const unsub = storageService.subscribe(() => {
-      setVisitationNotes(storageService.getVisitationNotes());
-      setLiveSyncVersion(v => v + 1);
-      onRefresh?.();
-    });
-    return unsub;
-  }, [onRefresh]);
+    const prevToday = prevTodayStrRef.current;
+    if (prevToday === todayStr) return;
+    prevTodayStrRef.current = todayStr;
+    const prevParts = prevToday.split('-').map(Number);
+    const nextDate = new Date(`${todayStr}T12:00:00.000Z`);
+    setSelectedCalendarDate(prev => (prev === prevToday ? todayStr : prev));
+    setTypeTargetDate(prev => (prev === prevToday ? todayStr : prev));
+    if (prevParts.length === 3) {
+      const prevYear = prevParts[0];
+      const prevMonth = prevParts[1] - 1;
+      setCalendarYear(y => (y === prevYear && calendarMonth === prevMonth ? nextDate.getUTCFullYear() : y));
+      setCalendarMonth(m => (m === prevMonth && calendarYear === prevYear ? nextDate.getUTCMonth() : m));
+    }
+  }, [todayStr, calendarYear, calendarMonth]);
 
   const isSeniorLeader = 
     currentUserRole === 'community_owner' ||
@@ -671,28 +699,7 @@ export const AttendanceLogView: React.FC<AttendanceLogViewProps> = ({
     return map;
   }, [effectiveAttendanceRecords, toStandardDateKey]);
 
-  // Latest active meeting date that has recorded attendance or stamps (e.g. Friday 2026-11-13)
-  const latestActiveAttendanceDate = useMemo(() => {
-    const dates = Array.from(attendanceCountByDate.keys()).filter(d => (attendanceCountByDate.get(d) || 0) > 0);
-    if (dates.length === 0) return todayStr;
-    dates.sort((a, b) => b.localeCompare(a));
-    return dates[0];
-  }, [attendanceCountByDate, todayStr]);
 
-  // Automatically sync selectedCalendarDate (and calendar month/year) to latestActiveAttendanceDate if todayStr has 0 records
-  React.useEffect(() => {
-    const todayCount = (attendanceCountByDate.get(todayStr) || 0) + (attendanceCountByDate.get(localTodayStr) || 0);
-    if (todayCount === 0 && latestActiveAttendanceDate && latestActiveAttendanceDate !== todayStr && selectedCalendarDate === todayStr) {
-      setSelectedCalendarDate(latestActiveAttendanceDate);
-      const parts = latestActiveAttendanceDate.split('-');
-      if (parts.length === 3) {
-        const yr = parseInt(parts[0], 10);
-        const mo = parseInt(parts[1], 10) - 1;
-        if (!isNaN(yr)) setCalendarYear(yr);
-        if (!isNaN(mo)) setCalendarMonth(mo);
-      }
-    }
-  }, [attendanceCountByDate, todayStr, localTodayStr, latestActiveAttendanceDate, selectedCalendarDate]);
 
   // Overall Historical Metrics (excluding holiday dates from total meeting days)
   const totalMeetingDays = useMemo(() => {
@@ -718,8 +725,9 @@ export const AttendanceLogView: React.FC<AttendanceLogViewProps> = ({
     if (!peakDay.date || peakDay.count === 0) return 'لا يوجد حضور حتى الآن';
     const parts = peakDay.date.split('-');
     if (parts.length < 3) return peakDay.date;
-    const d = new Date(parseInt(parts[0], 10), parseInt(parts[1], 10) - 1, parseInt(parts[2], 10));
+    const d = new Date(Date.UTC(parseInt(parts[0], 10), parseInt(parts[1], 10) - 1, parseInt(parts[2], 10), 12, 0, 0));
     return d.toLocaleDateString('ar-EG', {
+      timeZone: 'UTC',
       weekday: 'long',
       day: 'numeric',
       month: 'long',
@@ -807,21 +815,22 @@ export const AttendanceLogView: React.FC<AttendanceLogViewProps> = ({
     for (let y = 2020; y <= 2050; y++) {
       yearsSet.add(y);
     }
+    yearsSet.add(utcNow.getUTCFullYear());
     yearsSet.add(calendarYear);
     effectiveAttendanceRecords.forEach(r => {
       const y = parseInt(r.date.split('-')[0], 10);
       if (!isNaN(y)) yearsSet.add(y);
     });
     return Array.from(yearsSet).sort((a, b) => a - b);
-  }, [effectiveAttendanceRecords, calendarYear]);
+  }, [effectiveAttendanceRecords, calendarYear, utcNow]);
 
-  // Calendar Days Grid for calendarYear and calendarMonth
+  // Calendar Days Grid for calendarYear and calendarMonth (strictly UTC)
   const calendarDays = useMemo(() => {
-    const firstDayOfMonth = new Date(calendarYear, calendarMonth, 1);
-    const lastDayOfMonth = new Date(calendarYear, calendarMonth + 1, 0);
-    const totalDays = lastDayOfMonth.getDate();
+    const firstDayOfMonth = new Date(Date.UTC(calendarYear, calendarMonth, 1, 12, 0, 0));
+    const lastDayOfMonth = new Date(Date.UTC(calendarYear, calendarMonth + 1, 0, 12, 0, 0));
+    const totalDays = lastDayOfMonth.getUTCDate();
 
-    const jsDay = firstDayOfMonth.getDay();
+    const jsDay = firstDayOfMonth.getUTCDay();
     const startOffset = (jsDay + 1) % 7;
 
     const days: Array<{
@@ -851,8 +860,8 @@ export const AttendanceLogView: React.FC<AttendanceLogViewProps> = ({
       const monthPadded = String(calendarMonth + 1).padStart(2, '0');
       const dayPadded = String(d).padStart(2, '0');
       const dateStr = `${calendarYear}-${monthPadded}-${dayPadded}`;
-      const dayDate = new Date(calendarYear, calendarMonth, d);
-      const isFriday = dayDate.getDay() === 5; // Friday
+      const dayDate = new Date(Date.UTC(calendarYear, calendarMonth, d, 12, 0, 0));
+      const isFriday = dayDate.getUTCDay() === 5; // Friday
       const isToday = dateStr === todayStr;
       const holidayInfo = meetingHolidays[dateStr];
       const isHoliday = Boolean(holidayInfo);
@@ -893,8 +902,9 @@ export const AttendanceLogView: React.FC<AttendanceLogViewProps> = ({
     if (!selectedCalendarDate) return '';
     const parts = selectedCalendarDate.split('-');
     if (parts.length < 3) return selectedCalendarDate;
-    const d = new Date(parseInt(parts[0], 10), parseInt(parts[1], 10) - 1, parseInt(parts[2], 10));
+    const d = new Date(Date.UTC(parseInt(parts[0], 10), parseInt(parts[1], 10) - 1, parseInt(parts[2], 10), 12, 0, 0));
     return d.toLocaleDateString('ar-EG', {
+      timeZone: 'UTC',
       weekday: 'long',
       year: 'numeric',
       month: 'long',
@@ -1346,7 +1356,12 @@ export const AttendanceLogView: React.FC<AttendanceLogViewProps> = ({
 
           <button
             type="button"
-            onClick={() => setActiveSection('multi_year_calendar')}
+            onClick={() => {
+              if (activeSection !== 'multi_year_calendar') {
+                handleJumpToUtcToday();
+              }
+              setActiveSection('multi_year_calendar');
+            }}
             className={`px-3.5 py-2.5 rounded-xl font-black text-xs transition flex items-center justify-center gap-2 ${
               activeSection === 'multi_year_calendar'
                 ? 'bg-indigo-600 text-white shadow-md shadow-indigo-600/20'
@@ -1932,7 +1947,10 @@ export const AttendanceLogView: React.FC<AttendanceLogViewProps> = ({
                 <div className="relative">
                   <select
                     value={calendarYear}
-                    onChange={(e) => setCalendarYear(parseInt(e.target.value, 10))}
+                    onChange={(e) => {
+                      setCalendarYear(parseInt(e.target.value, 10));
+                      setCustomYearInput('');
+                    }}
                     className="appearance-none bg-slate-100 hover:bg-slate-200 text-slate-900 font-black text-xs py-2 pr-3 pl-8 rounded-xl border border-slate-200 focus:outline-none focus:ring-2 focus:ring-indigo-500 cursor-pointer font-mono"
                   >
                     {yearOptions.map(yr => (
@@ -2007,12 +2025,9 @@ export const AttendanceLogView: React.FC<AttendanceLogViewProps> = ({
 
                 <button
                   type="button"
-                  onClick={() => {
-                    setCalendarYear(utcNow.getUTCFullYear());
-                    setCalendarMonth(utcNow.getUTCMonth());
-                    setSelectedCalendarDate(todayStr);
-                  }}
-                  className="px-3 py-1.5 rounded-xl bg-emerald-100 hover:bg-emerald-200 text-emerald-900 text-xs font-bold transition mr-2"
+                  onClick={handleJumpToUtcToday}
+                  className="px-3 py-1.5 rounded-xl bg-emerald-100 hover:bg-emerald-200 text-emerald-900 text-xs font-bold transition mr-2 cursor-pointer active:scale-95"
+                  title="الانتقال الفوري إلى اليوم الحالي بالتوقيت العالمي (UTC)"
                 >
                   اليوم الحالي
                 </button>
@@ -2025,14 +2040,17 @@ export const AttendanceLogView: React.FC<AttendanceLogViewProps> = ({
               <div className="flex items-center gap-1.5 min-w-max">
                 {ARABIC_MONTHS.map((mName, idx) => {
                   const isSelected = calendarMonth === idx;
+                  const isCurrentUtcMonth = calendarYear === utcNow.getUTCFullYear() && idx === utcNow.getUTCMonth();
                   return (
                     <button
                       key={mName}
                       type="button"
                       onClick={() => setCalendarMonth(idx)}
-                      className={`px-3 py-1 rounded-xl text-xs font-bold transition ${
+                      className={`px-3 py-1 rounded-xl text-xs font-bold transition cursor-pointer ${
                         isSelected
                           ? 'bg-purple-600 text-white shadow-2xs'
+                          : isCurrentUtcMonth
+                          ? 'bg-emerald-50 text-emerald-900 border border-emerald-300 hover:bg-emerald-100'
                           : 'bg-slate-50 text-slate-600 hover:bg-slate-100'
                       }`}
                     >
@@ -2100,8 +2118,10 @@ export const AttendanceLogView: React.FC<AttendanceLogViewProps> = ({
                       onClick={() => setSelectedCalendarDate(dItem.dateStr)}
                       title={isHoliday ? `يوم إجازة: ${dItem.holidayReason || 'إجازة رسمية'}` : undefined}
                       className={`h-20 sm:h-24 p-2 rounded-2xl border transition-all text-right flex flex-col justify-between relative group ${dayTileBg} ${
-                        isSelected 
-                          ? 'ring-4 ring-indigo-500 ring-offset-2 scale-102 z-10' 
+                        isSelected
+                          ? 'ring-4 ring-indigo-500 ring-offset-2 scale-102 z-10'
+                          : dItem.isToday
+                          ? 'ring-2 ring-emerald-500/80 ring-offset-1 hover:scale-101'
                           : 'hover:scale-101'
                       }`}
                     >
@@ -2118,7 +2138,7 @@ export const AttendanceLogView: React.FC<AttendanceLogViewProps> = ({
                               🏖️ إجازة
                             </span>
                           )}
-                          {dItem.isToday && !isHoliday && (
+                          {dItem.isToday && (
                             <span className="text-[9px] font-black px-1.5 py-0.5 rounded-full bg-amber-400 text-slate-950 shadow-2xs">
                               اليوم
                             </span>
