@@ -7,6 +7,7 @@ import {
   exportToCSV 
 } from '../../services/storageService';
 import { MeetingLogoStamp } from '../MeetingLogoStamp';
+import { WhatsAppSelectorModal } from '../WhatsAppSelectorModal';
 import { 
   Gift, 
   Sparkles, 
@@ -197,12 +198,12 @@ export const AttendanceGiftsView: React.FC<AttendanceGiftsViewProps> = ({
     exportToCSV(`كشف_هدايا_الحضور_${ARABIC_MONTHS[selectedMonthIndex]}_${selectedYear}`, rows);
   };
 
-  // Generate WhatsApp Congrats link
-  const getWhatsAppCongratsUrl = (item: typeof membersMonthlyData[0]) => {
-    const cleanPhone = (item.member?.whatsapp || item.member?.phone || '').replace(/[^0-9]/g, '');
+  const [whatsAppModalData, setWhatsAppModalData] = useState<{ phone: string; name: string; message: string } | null>(null);
+
+  // Generate WhatsApp Congrats message
+  const getWhatsAppCongratsMessage = (item: typeof membersMonthlyData[0]) => {
     const monthName = ARABIC_MONTHS[selectedMonthIndex];
-    const text = `سلام ونعمة يا ${item.member.fullName} الغالي 🕊️\nمَبْرُوكْ! فرحنا بانتظامك ومواظبتك معانا في اجتماع الشباب (الثلاثة فتية) طوال شهر ${monthName} ${selectedYear}، وحضرت جميع جمعات الشهر (${monthFridays.length} جمعات) بدون غياب! 🎉🎁\n\nهديتك في انتظارك من الخدام في الاجتماع القادم! ✨\n\n«فَرِحْتُ بِالْقَائِلِينَ لِي: إِلَى بَيْتِ الرَّبِّ نَذْهَبُ.» (مزمور 122:1)`;
-    return `https://wa.me/${cleanPhone}?text=${encodeURIComponent(text)}`;
+    return `سلام ونعمة يا ${item.member.fullName} الغالي 🕊️\nمَبْرُوكْ! فرحنا بانتظامك ومواظبتك معانا في اجتماع الشباب (الثلاثة فتية) طوال شهر ${monthName} ${selectedYear}، وحضرت جميع جمعات الشهر (${monthFridays.length} جمعات) بدون غياب! 🎉🎁\n\nهديتك في انتظارك من الخدام في الاجتماع القادم! ✨\n\n«فَرِحْتُ بِالْقَائِلِينَ لِي: إِلَى بَيْتِ الرَّبِّ نَذْهَبُ.» (مزمور 122:1)`;
   };
 
   return (
@@ -669,15 +670,18 @@ export const AttendanceGiftsView: React.FC<AttendanceGiftsViewProps> = ({
 
                   {/* WhatsApp Congratulations Button */}
                   {isQualified && (
-                    <a
-                      href={getWhatsAppCongratsUrl(item)}
-                      target="_blank"
-                      rel="noreferrer"
-                      className="p-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white transition shadow-2xs"
-                      title="إرسال تهنئة عبر الواتساب"
+                    <button
+                      type="button"
+                      onClick={() => setWhatsAppModalData({
+                        phone: item.member?.whatsapp || item.member?.phone || '',
+                        name: item.member.fullName,
+                        message: getWhatsAppCongratsMessage(item)
+                      })}
+                      className="p-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white transition shadow-2xs cursor-pointer"
+                      title="اختر واتساب الرسمي أو واتساب بيزنس"
                     >
                       <MessageCircle className="w-4 h-4" />
-                    </a>
+                    </button>
                   )}
 
                 </div>
@@ -726,6 +730,16 @@ export const AttendanceGiftsView: React.FC<AttendanceGiftsViewProps> = ({
             </div>
           </div>
         </div>
+      )}
+
+      {whatsAppModalData && (
+        <WhatsAppSelectorModal
+          isOpen={Boolean(whatsAppModalData)}
+          onClose={() => setWhatsAppModalData(null)}
+          phoneNumber={whatsAppModalData.phone}
+          recipientName={whatsAppModalData.name}
+          defaultMessage={whatsAppModalData.message}
+        />
       )}
 
     </div>

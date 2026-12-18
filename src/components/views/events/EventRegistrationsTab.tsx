@@ -13,6 +13,7 @@ import {
   PAYMENT_METHOD_LABELS,
   PAYMENT_STATUS_LABELS
 } from '../../../services/eventsService';
+import { WhatsAppSelectorModal } from '../../WhatsAppSelectorModal';
 import {
   Search,
   UserPlus,
@@ -63,6 +64,7 @@ export const EventRegistrationsTab: React.FC<EventRegistrationsTabProps> = ({
   onRefresh,
   onOpenPaymentForReg
 }) => {
+  const [whatsAppModalData, setWhatsAppModalData] = useState<{ phone: string; name: string } | null>(null);
   // Servant Internal Registration State
   const [memberSearchQuery, setMemberSearchQuery] = useState('');
   const [debouncedMemberQuery, setDebouncedMemberQuery] = useState('');
@@ -1001,15 +1003,14 @@ export const EventRegistrationsTab: React.FC<EventRegistrationsTabProps> = ({
                           )}
 
                           {member?.whatsapp && (
-                            <a
-                              href={`https://wa.me/${(member.whatsapp || member.phone).replace(/\D/g, '')}`}
-                              target="_blank"
-                              rel="noreferrer"
-                              className="p-1.5 rounded-lg bg-green-50 hover:bg-green-100 text-green-700 border border-green-200 transition"
-                              title="مراسلة عبر واتساب"
+                            <button
+                              type="button"
+                              onClick={() => setWhatsAppModalData({ phone: member.whatsapp || member.phone, name: member.fullName })}
+                              className="p-1.5 rounded-lg bg-green-50 hover:bg-green-100 text-green-700 border border-green-200 transition cursor-pointer"
+                              title="اختر واتساب الرسمي أو واتساب بيزنس"
                             >
                               <MessageCircle className="w-3.5 h-3.5" />
-                            </a>
+                            </button>
                           )}
 
                           {canCancelRegistrations && (
@@ -1227,6 +1228,15 @@ export const EventRegistrationsTab: React.FC<EventRegistrationsTabProps> = ({
             </div>
           </div>
         </div>
+      )}
+      {whatsAppModalData && (
+        <WhatsAppSelectorModal
+          isOpen={Boolean(whatsAppModalData)}
+          onClose={() => setWhatsAppModalData(null)}
+          phoneNumber={whatsAppModalData.phone}
+          recipientName={whatsAppModalData.name}
+          defaultMessage={`سلام ونعمة يا ${whatsAppModalData.name.split(' ')[0]} 🕊️، بخصوص تسجيلك في ${event.name}...`}
+        />
       )}
     </div>
   );

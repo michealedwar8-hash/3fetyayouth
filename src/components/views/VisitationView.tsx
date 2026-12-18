@@ -762,12 +762,9 @@ export const VisitationView: React.FC<VisitationViewProps> = ({
     return `tel:${cleanDigits.startsWith('+') ? cleanDigits : '+' + cleanDigits}`;
   };
 
-  // WhatsApp chat link
-  const getWhatsAppLink = (whatsapp: string, memberName: string) => {
-    const clean = whatsapp.replace(/\D/g, '');
-    const greetingMsg = encodeURIComponent(`سلام ونعمة يا ${memberName.split(' ')[0]}، بفتقدك من اجتماع الثلاثة فتية للشباب السوداني.`);
-    return `https://wa.me/${clean}?text=${greetingMsg}`;
-  };
+  // WhatsApp chat greeting message
+  const getWhatsAppGreeting = (memberName: string) =>
+    `سلام ونعمة يا ${memberName.split(' ')[0]}، بفتقدك من اجتماع الثلاثة فتية للشباب السوداني.`;
 
   return (
     <div className="space-y-6">
@@ -1113,16 +1110,19 @@ export const VisitationView: React.FC<VisitationViewProps> = ({
                         </a>
 
                         {/* Direct WhatsApp Chat Button */}
-                        <a
-                          href={getWhatsAppLink(youth.whatsapp, youth.fullName)}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs transition flex items-center gap-1.5 shadow-2xs"
-                          title="محادثة واتساب مباشرة"
+                        <button
+                          type="button"
+                          onClick={() => setWhatsAppServantModal({
+                            phone: youth.whatsapp || youth.phone,
+                            name: youth.fullName,
+                            message: getWhatsAppGreeting(youth.fullName)
+                          })}
+                          className="px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs transition flex items-center gap-1.5 shadow-2xs cursor-pointer"
+                          title="اختر واتساب الرسمي أو واتساب بيزنس"
                         >
                           <MessageCircle className="w-3.5 h-3.5" />
                           <span>محادثة واتساب</span>
-                        </a>
+                        </button>
 
                         {/* Pastoral Notes Button (ملاحظات الحالة الرعوية) */}
                         <button
@@ -1769,16 +1769,19 @@ export const VisitationView: React.FC<VisitationViewProps> = ({
                                     <span className="sm:inline md:hidden 2xl:inline">اتصال</span>
                                   </a>
 
-                                  <a
-                                    href={getWhatsAppLink(youth.whatsapp, youth.fullName)}
-                                    target="_blank"
-                                    rel="noopener noreferrer"
-                                    className="px-2 py-1.5 rounded-xl bg-emerald-600 text-white hover:bg-emerald-700 transition flex items-center gap-1 font-bold text-[11px] whitespace-nowrap"
-                                    title="محادثة واتساب مباشرة"
+                                  <button
+                                    type="button"
+                                    onClick={() => setWhatsAppServantModal({
+                                      phone: youth.whatsapp || youth.phone,
+                                      name: youth.fullName,
+                                      message: getWhatsAppGreeting(youth.fullName)
+                                    })}
+                                    className="px-2 py-1.5 rounded-xl bg-emerald-600 text-white hover:bg-emerald-700 transition flex items-center gap-1 font-bold text-[11px] whitespace-nowrap cursor-pointer"
+                                    title="اختر واتساب الرسمي أو واتساب بيزنس"
                                   >
                                     <MessageCircle className="w-3.5 h-3.5 shrink-0" />
                                     <span className="sm:inline md:hidden 2xl:inline">واتساب</span>
-                                  </a>
+                                  </button>
 
                                   <button
                                     type="button"
@@ -2836,16 +2839,19 @@ export const VisitationView: React.FC<VisitationViewProps> = ({
                           <span>اتصال</span>
                         </a>
 
-                        <a
-                          href={getWhatsAppLink(youth.whatsapp, youth.fullName)}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs transition flex items-center gap-1 shadow-2xs"
-                          title="محادثة واتساب"
+                        <button
+                          type="button"
+                          onClick={() => setWhatsAppServantModal({
+                            phone: youth.whatsapp || youth.phone,
+                            name: youth.fullName,
+                            message: getWhatsAppGreeting(youth.fullName)
+                          })}
+                          className="px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs transition flex items-center gap-1 shadow-2xs cursor-pointer"
+                          title="اختر واتساب الرسمي أو واتساب بيزنس"
                         >
                           <MessageCircle className="w-3.5 h-3.5" />
                           <span>واتساب</span>
-                        </a>
+                        </button>
                       </div>
                     </div>
                   ));

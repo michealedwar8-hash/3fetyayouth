@@ -3,6 +3,7 @@ import confetti from 'canvas-confetti';
 import { Registrant, UserRole } from '../../types';
 import { storageService, deduplicateAndMergeMembers } from '../../services/storageService';
 import { oneSignalService } from '../../services/oneSignalService';
+import { WhatsAppSelectorModal } from '../WhatsAppSelectorModal';
 import { 
   Cake, 
   Sparkles, 
@@ -39,6 +40,7 @@ export const BirthdaysView: React.FC<BirthdaysViewProps> = ({
     isServantRole ? 'members' : 'servants'
   );
   const [activeGroup, setActiveGroup] = useState<'all' | 'today' | 'recent' | 'last'>('all');
+  const [whatsAppModalData, setWhatsAppModalData] = useState<{ phone: string; name: string; message: string } | null>(null);
 
   const isOfficialLeader = 
     !isGenderRestrictedRole && (
@@ -164,22 +166,15 @@ export const BirthdaysView: React.FC<BirthdaysViewProps> = ({
     }
   };
 
-  const getWhatsAppBirthdayLink = (whatsapp: string, fullName: string, role: UserRole, gender: 'male' | 'female') => {
-    const clean = whatsapp.replace(/\D/g, '');
+  const getBirthdayMessage = (fullName: string, role: UserRole, gender: 'male' | 'female') => {
     const first = fullName.split(' ')[0];
 
     if (role !== 'member') {
       const roleTitle = getRoleInfo(role, gender).title;
-      const text = encodeURIComponent(
-        `🎉 كل سنة وحضرتك طيب وبألف خير وصحة يا ${roleTitle} ${fullName}! 🎂✨\nعيد ميلاد سعيد ومبارك، ربنا يبارك خدمتك وتعب محبتك ويديم أثمارك في حقل الرب ويفرح قلبك بكل بركة سماوية. 🕊️✝️\n\nمحبتنا الخالصة من جميع إخوتك في أسرة خدمة اجتماع الثلاثة فتية القديسين 🤍`
-      );
-      return `https://wa.me/${clean}?text=${text}`;
+      return `🎉 كل سنة وحضرتك طيب وبألف خير وصحة يا ${roleTitle} ${fullName}! 🎂✨\nعيد ميلاد سعيد ومبارك، ربنا يبارك خدمتك وتعب محبتك ويديم أثمارك في حقل الرب ويفرح قلبك بكل بركة سماوية. 🕊️✝️\n\nمحبتنا الخالصة من جميع إخوتك في أسرة خدمة اجتماع الثلاثة فتية القديسين 🤍`;
     }
 
-    const text = encodeURIComponent(
-      `🎉 كل سنة وأنت طيب وبألف خير وصحة يا ${first}! 🎂\nعيد ميلاد سعيد ونتمنى لك سنة مباركة مليانة سلام وفرح مع ربنا يسوع المسيح. 🕊️✨\n\nمحبتنا من أسرة اجتماع الثلاثة فتية - الشباب السوداني ✝️`
-    );
-    return `https://wa.me/${clean}?text=${text}`;
+    return `🎉 كل سنة وأنت طيب وبألف خير وصحة يا ${first}! 🎂\nعيد ميلاد سعيد ونتمنى لك سنة مباركة مليانة سلام وفرح مع ربنا يسوع المسيح. 🕊️✨\n\nمحبتنا من أسرة اجتماع الثلاثة فتية - الشباب السوداني ✝️`;
   };
 
   const getTelLink = (phone: string) => {
@@ -545,15 +540,19 @@ export const BirthdaysView: React.FC<BirthdaysViewProps> = ({
                         <span>اتصال</span>
                       </a>
 
-                      <a
-                        href={getWhatsAppBirthdayLink(member.whatsapp, member.fullName, member.role, member.gender)}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="flex-2 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-black text-xs flex items-center justify-center gap-1.5 transition shadow-sm"
+                      <button
+                        type="button"
+                        onClick={() => setWhatsAppModalData({
+                          phone: member.whatsapp || member.phone,
+                          name: member.fullName,
+                          message: getBirthdayMessage(member.fullName, member.role, member.gender)
+                        })}
+                        className="flex-2 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-black text-xs flex items-center justify-center gap-1.5 transition shadow-sm cursor-pointer"
+                        title="اختر واتساب الرسمي أو واتساب بيزنس"
                       >
                         <MessageCircle className="w-4 h-4" />
                         <span>إرسال تهنئة فورية بالواتساب 🎂</span>
-                      </a>
+                      </button>
                     </div>
                   </div>
                 );
@@ -646,15 +645,19 @@ export const BirthdaysView: React.FC<BirthdaysViewProps> = ({
                           <span>اتصال</span>
                         </a>
 
-                        <a
-                          href={getWhatsAppBirthdayLink(member.whatsapp, member.fullName, member.role, member.gender)}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="text-emerald-700 hover:text-emerald-800 font-bold flex items-center gap-1 text-[11px]"
+                        <button
+                          type="button"
+                          onClick={() => setWhatsAppModalData({
+                            phone: member.whatsapp || member.phone,
+                            name: member.fullName,
+                            message: getBirthdayMessage(member.fullName, member.role, member.gender)
+                          })}
+                          className="text-emerald-700 hover:text-emerald-800 font-bold flex items-center gap-1 text-[11px] cursor-pointer"
+                          title="اختر واتساب الرسمي أو واتساب بيزنس"
                         >
                           <MessageCircle className="w-3.5 h-3.5" />
                           <span>تجهيز تهنئة</span>
-                        </a>
+                        </button>
                       </div>
                     </div>
                   </div>
@@ -744,15 +747,19 @@ export const BirthdaysView: React.FC<BirthdaysViewProps> = ({
                           <span>اتصال</span>
                         </a>
 
-                        <a
-                          href={getWhatsAppBirthdayLink(member.whatsapp, member.fullName, member.role, member.gender)}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="text-slate-700 hover:text-emerald-700 font-bold flex items-center gap-1 text-[11px]"
+                        <button
+                          type="button"
+                          onClick={() => setWhatsAppModalData({
+                            phone: member.whatsapp || member.phone,
+                            name: member.fullName,
+                            message: getBirthdayMessage(member.fullName, member.role, member.gender)
+                          })}
+                          className="text-slate-700 hover:text-emerald-700 font-bold flex items-center gap-1 text-[11px] cursor-pointer"
+                          title="اختر واتساب الرسمي أو واتساب بيزنس"
                         >
                           <MessageCircle className="w-3.5 h-3.5" />
                           <span>معايدة متأخرة</span>
-                        </a>
+                        </button>
                       </div>
                     </div>
                   </div>
@@ -761,6 +768,16 @@ export const BirthdaysView: React.FC<BirthdaysViewProps> = ({
             </div>
           )}
         </div>
+      )}
+
+      {whatsAppModalData && (
+        <WhatsAppSelectorModal
+          isOpen={Boolean(whatsAppModalData)}
+          onClose={() => setWhatsAppModalData(null)}
+          phoneNumber={whatsAppModalData.phone}
+          recipientName={whatsAppModalData.name}
+          defaultMessage={whatsAppModalData.message}
+        />
       )}
 
     </div>

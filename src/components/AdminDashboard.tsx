@@ -6,6 +6,7 @@ import { oneSignalService } from '../services/oneSignalService';
 import { formatRecipientNameWithTitle } from '../utils/recipientNameFormatter';
 import { lazyWithRetry } from '../utils/lazyWithRetry';
 import { AppErrorBoundary } from './AppErrorBoundary';
+import { WhatsAppSelectorModal } from './WhatsAppSelectorModal';
 
 const MakhdomeenView = lazyWithRetry(() => import('./views/MakhdomeenView').then(m => ({ default: m.MakhdomeenView })));
 const NotificationShade = lazyWithRetry(() => import('./NotificationShade').then(m => ({ default: m.NotificationShade })));
@@ -133,6 +134,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   // Notification Shade state & unread tracker
   const [isNotificationShadeOpen, setIsNotificationShadeOpen] = useState(false);
   const [selectedShadeAnnouncement, setSelectedShadeAnnouncement] = useState<Announcement | null>(null);
+  const [isSupportWhatsAppOpen, setIsSupportWhatsAppOpen] = useState(false);
   const [unreadCount, setUnreadCount] = useState(0);
   const [hasActiveCompetition, setHasActiveCompetition] = useState<boolean>(() => storageService.hasActiveKahootCompetition());
 
@@ -1554,15 +1556,15 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
           {/* Direct Support / دعم فني WhatsApp Footer */}
           <div className="pt-4 border-t border-slate-200/70 flex justify-center no-print">
-            <a
-              href="https://wa.me/201288651567"
-              target="_blank"
-              rel="noopener noreferrer"
-              className="inline-flex items-center gap-2 px-4 py-2 rounded-2xl bg-[#1f2937] hover:bg-[#111827] text-white font-black text-xs shadow-md shadow-slate-900/20 transition active:scale-95"
+            <button
+              type="button"
+              onClick={() => setIsSupportWhatsAppOpen(true)}
+              className="inline-flex items-center gap-2 px-4 py-2 rounded-2xl bg-[#1f2937] hover:bg-[#111827] text-white font-black text-xs shadow-md shadow-slate-900/20 transition active:scale-95 cursor-pointer"
+              title="اختر واتساب الرسمي أو واتساب بيزنس"
             >
               <span>💬</span>
               <span>دعم فني / Support</span>
-            </a>
+            </button>
           </div>
         </div>
       </main>
@@ -1592,6 +1594,16 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         </Suspense>
       )}
 
+
+      {isSupportWhatsAppOpen && (
+        <WhatsAppSelectorModal
+          isOpen={isSupportWhatsAppOpen}
+          onClose={() => setIsSupportWhatsAppOpen(false)}
+          phoneNumber="201288651567"
+          recipientName="الدعم الفني"
+          defaultMessage="سلام ونعمة، أحتاج دعم فني بخصوص موقع خدمة الثلاثة فتية."
+        />
+      )}
 
     </div>
   );

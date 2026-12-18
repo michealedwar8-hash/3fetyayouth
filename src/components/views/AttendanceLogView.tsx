@@ -1,6 +1,7 @@
 import React, { useState, useMemo, useRef, useCallback } from 'react';
 import { AttendanceRecord, MeetingHolidayEntry, Registrant, UserRole, VisitationNote } from '../../types';
 import { exportToCSV, storageService, playAttendanceBeep, deduplicateAndMergeMembers, calculateAbsenceWithHolidays } from '../../services/storageService';
+import { WhatsAppSelectorModal } from '../WhatsAppSelectorModal';
 import { 
   Calendar, 
   Download, 
@@ -611,6 +612,7 @@ export const AttendanceLogView: React.FC<AttendanceLogViewProps> = ({
   const [noteModalMember, setNoteModalMember] = useState<Registrant | null>(null);
   const [newNoteContent, setNewNoteContent] = useState<string>('');
   const [noteSaveSuccess, setNoteSaveSuccess] = useState<boolean>(false);
+  const [whatsAppModalData, setWhatsAppModalData] = useState<{ phone: string; name: string } | null>(null);
 
   // Auto-advance calendar selection across UTC midnight if user was viewing the previous UTC day/month
   React.useEffect(() => {
@@ -1775,15 +1777,14 @@ export const AttendanceLogView: React.FC<AttendanceLogViewProps> = ({
                                   >
                                     <Phone className="w-3.5 h-3.5" />
                                   </a>
-                                  <a
-                                    href={waLink}
-                                    target="_blank"
-                                    rel="noopener noreferrer"
-                                    className="p-1.5 rounded-lg bg-emerald-50 hover:bg-emerald-100 text-emerald-700 transition"
-                                    title="مراسلة واتساب"
+                                  <button
+                                    type="button"
+                                    onClick={() => setWhatsAppModalData({ phone: member.whatsapp || member.phone, name: member.fullName })}
+                                    className="p-1.5 rounded-lg bg-emerald-50 hover:bg-emerald-100 text-emerald-700 transition cursor-pointer"
+                                    title="اختر واتساب الرسمي أو واتساب بيزنس"
                                   >
                                     <MessageCircle className="w-3.5 h-3.5" />
-                                  </a>
+                                  </button>
                                 </>
                               )}
                             </div>
@@ -2438,15 +2439,14 @@ export const AttendanceLogView: React.FC<AttendanceLogViewProps> = ({
                                   >
                                     <Phone className="w-3.5 h-3.5" />
                                   </a>
-                                  <a
-                                    href={waLink}
-                                    target="_blank"
-                                    rel="noopener noreferrer"
-                                    className="p-1.5 rounded-lg bg-emerald-50 hover:bg-emerald-100 text-emerald-700 transition"
-                                    title="مراسلة واتساب"
+                                  <button
+                                    type="button"
+                                    onClick={() => setWhatsAppModalData({ phone: member.whatsapp || member.phone, name: member.fullName })}
+                                    className="p-1.5 rounded-lg bg-emerald-50 hover:bg-emerald-100 text-emerald-700 transition cursor-pointer"
+                                    title="اختر واتساب الرسمي أو واتساب بيزنس"
                                   >
                                     <MessageCircle className="w-3.5 h-3.5" />
-                                  </a>
+                                  </button>
                                 </>
                               )}
                             </div>
@@ -2943,16 +2943,15 @@ export const AttendanceLogView: React.FC<AttendanceLogViewProps> = ({
                           </a>
 
                           {member.whatsapp && (
-                            <a
-                              href={waLink}
-                              target="_blank"
-                              rel="noopener noreferrer"
-                              className="px-2.5 py-1.5 rounded-xl bg-emerald-50 hover:bg-emerald-100 text-emerald-800 font-bold text-xs flex items-center gap-1 transition border border-emerald-200"
-                              title="مراسلة واتساب للافتقاد"
+                            <button
+                              type="button"
+                              onClick={() => setWhatsAppModalData({ phone: member.whatsapp || member.phone, name: member.fullName })}
+                              className="px-2.5 py-1.5 rounded-xl bg-emerald-50 hover:bg-emerald-100 text-emerald-800 font-bold text-xs flex items-center gap-1 transition border border-emerald-200 cursor-pointer"
+                              title="اختر واتساب الرسمي أو واتساب بيزنس"
                             >
                               <MessageCircle className="w-3.5 h-3.5 text-emerald-600" />
                               <span>واتساب</span>
-                            </a>
+                            </button>
                           )}
                         </div>
 
@@ -4013,6 +4012,16 @@ export const AttendanceLogView: React.FC<AttendanceLogViewProps> = ({
 
           </div>
         </div>
+      )}
+
+      {whatsAppModalData && (
+        <WhatsAppSelectorModal
+          isOpen={Boolean(whatsAppModalData)}
+          onClose={() => setWhatsAppModalData(null)}
+          phoneNumber={whatsAppModalData.phone}
+          recipientName={whatsAppModalData.name}
+          defaultMessage={`سلام ونعمة يا ${whatsAppModalData.name.split(' ')[0]} 🕊️، بطمن عليك من خدمة الثلاثة فتية... منتظرينك في الاجتماع! ❤️✨`}
+        />
       )}
 
     </div>

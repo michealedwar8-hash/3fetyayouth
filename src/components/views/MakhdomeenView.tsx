@@ -21,6 +21,7 @@ import { lazyWithRetry } from '../../utils/lazyWithRetry';
 const EditMemberModal = lazyWithRetry(() => import('../EditMemberModal').then(m => ({ default: m.EditMemberModal })));
 const IdCardItem = lazyWithRetry(() => import('../IdCardItem').then(m => ({ default: m.IdCardItem })));
 import { PhotoLightboxModal } from '../PhotoLightboxModal';
+import { WhatsAppSelectorModal } from '../WhatsAppSelectorModal';
 import { 
   Users, 
   Search, 
@@ -84,6 +85,7 @@ interface MakhdomeenMemberCardProps {
   onInstantDelete: (member: Registrant, e: React.MouseEvent) => void;
   onCancelMembership: (member: Registrant) => void;
   onBlockMember: (member: Registrant) => void;
+  onOpenWhatsApp: (data: { phone: string; name: string }) => void;
   getRoleBadge: (role: UserRole) => React.ReactNode;
 }
 
@@ -112,6 +114,7 @@ const MakhdomeenMemberCard = React.memo<MakhdomeenMemberCardProps>(({
   onInstantDelete,
   onCancelMembership,
   onBlockMember,
+  onOpenWhatsApp,
   getRoleBadge,
 }) => {
   const safeMemberPhoto = resolveSafePhotoUrl(
@@ -327,10 +330,8 @@ const MakhdomeenMemberCard = React.memo<MakhdomeenMemberCardProps>(({
 
             {(() => {
               if (canViewContacts) {
-                const cleanWa = (member.whatsapp || member.phone || '').replace(/\D/g, '');
                 const cleanPhone = (member.phone || '').replace(/[^0-9+]/g, '');
                 const telLink = cleanPhone ? `tel:${cleanPhone.startsWith('+') ? cleanPhone : '+' + cleanPhone}` : '#';
-                const waLink = cleanWa ? `https://wa.me/${cleanWa}` : '#';
 
                 return (
                   <div className="mt-2.5 space-y-1.5" onClick={(e) => e.stopPropagation()}>
@@ -352,19 +353,20 @@ const MakhdomeenMemberCard = React.memo<MakhdomeenMemberCardProps>(({
                     {member.whatsapp && (
                       <div className="flex items-center justify-between gap-2 bg-emerald-50/70 border border-emerald-200/80 rounded-xl px-2.5 py-1 text-xs">
                         <span className="font-mono font-bold text-emerald-900" dir="ltr">{member.whatsapp}</span>
-                        <a
-                          href={waLink}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          onClick={(e) => e.stopPropagation()}
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onOpenWhatsApp({ phone: member.whatsapp || member.phone, name: member.fullName });
+                          }}
                           className="px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-extrabold text-[11px] flex items-center gap-1 transition shadow-2xs cursor-pointer active:scale-95"
-                          title="محادثة واتساب مباشرة مع المخدوم"
+                          title="اختر واتساب الرسمي أو واتساب بيزنس"
                         >
                           <svg className="w-3.5 h-3.5 fill-current shrink-0" viewBox="0 0 24 24">
                             <path d="M12.04 2C6.58 2 2.13 6.45 2.13 11.91C2.13 13.66 2.59 15.36 3.45 16.86L2.05 22L7.3 20.62C8.75 21.41 10.38 21.83 12.04 21.83C17.5 21.83 21.95 17.38 21.95 11.92C21.95 9.27 20.92 6.78 19.05 4.91C17.18 3.03 14.69 2 12.04 2M12.05 3.67C14.25 3.67 16.31 4.53 17.87 6.09C19.42 7.65 20.28 9.72 20.28 11.92C20.28 16.46 16.58 20.15 12.04 20.15C10.56 20.15 9.11 19.76 7.85 19.01L7.55 18.83L4.43 19.65L5.26 16.61L5.06 16.29C4.24 14.99 3.8 13.47 3.8 11.91C3.81 7.37 7.5 3.67 12.05 3.67M9.27 7.49C9.09 7.49 8.89 7.5 8.71 7.53C8.49 7.56 8.27 7.7 8.16 7.91C7.8 8.64 7.22 10.15 7.9 11.75C8.58 13.34 9.92 14.98 12.09 15.93C13.88 16.71 15.08 16.47 15.54 16.24C16 16.01 17.03 14.96 17.24 14.36C17.45 13.77 17.45 13.26 17.39 13.15C17.32 13.05 17.18 12.98 16.94 12.86C16.7 12.74 15.51 12.16 15.29 12.08C15.06 12 14.9 11.96 14.73 12.2C14.57 12.44 14.1 13.03 13.96 13.19C13.82 13.35 13.68 13.37 13.44 13.25C13.2 13.13 12.43 12.88 11.51 12.06C10.79 11.42 10.3 10.63 10.16 10.39C10.02 10.15 10.15 10.02 10.27 9.9C10.38 9.79 10.51 9.61 10.64 9.47C10.76 9.32 10.8 9.21 10.88 9.04C10.96 8.88 10.92 8.74 10.86 8.62C10.8 8.5 10.33 7.35 10.13 6.87C9.93 6.4 9.73 6.46 9.57 6.45C9.42 6.45 9.27 6.45 9.27 7.49Z" />
                           </svg>
                           <span>واتساب</span>
-                        </a>
+                        </button>
                       </div>
                     )}
 
@@ -795,6 +797,12 @@ export const MakhdomeenView: React.FC<MakhdomeenViewProps> = ({
 
   // WhatsApp / Instagram style Photo Zoom Lightbox Modal
   const [enlargedPhotoMember, setEnlargedPhotoMember] = useState<Registrant | null>(null);
+
+  // WhatsApp Official / Business Selector Modal
+  const [whatsAppModalData, setWhatsAppModalData] = useState<{ phone: string; name: string } | null>(null);
+  const handleOpenWhatsAppModal = useCallback((data: { phone: string; name: string }) => {
+    setWhatsAppModalData(data);
+  }, []);
 
   // Keyboard shortcut: close enlarged photo on Escape key
   useEffect(() => {
@@ -1657,6 +1665,7 @@ export const MakhdomeenView: React.FC<MakhdomeenViewProps> = ({
                     onInstantDelete={handleInstantDeleteMember}
                     onCancelMembership={setCancellingMember}
                     onBlockMember={setBlockingMember}
+                    onOpenWhatsApp={handleOpenWhatsAppModal}
                     getRoleBadge={getRoleBadge}
                   />
                 );
@@ -2950,6 +2959,17 @@ export const MakhdomeenView: React.FC<MakhdomeenViewProps> = ({
             ) || ''
           }
           onClose={() => setEnlargedPhotoMember(null)}
+        />
+      )}
+
+      {/* WhatsApp Official & WhatsApp Business Selector Modal */}
+      {whatsAppModalData && (
+        <WhatsAppSelectorModal
+          isOpen={Boolean(whatsAppModalData)}
+          onClose={() => setWhatsAppModalData(null)}
+          phoneNumber={whatsAppModalData.phone}
+          recipientName={whatsAppModalData.name}
+          defaultMessage={`سلام ونعمة يا ${whatsAppModalData.name.split(' ')[0]} 🕊️، بطمن عليك من خدمة الثلاثة فتية... منتظرينك في الاجتماع! ❤️✨`}
         />
       )}
 
